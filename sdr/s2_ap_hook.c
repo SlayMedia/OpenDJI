@@ -2034,7 +2034,7 @@ static void odji_sdr_task(void *arg)
         case CMD_FM_SIN_STATS: {
             uint32_t st[11];
             for (uint32_t i = 0; i < 8u; i++) st[i] = g_fms_stats[i];
-            st[8] = g_fms_wr; st[9] = g_fms_rd; st[10] = g_fms_err;
+            st[8] = g_fms_wr; st[9] = g_fms_rd; st[10] = g_fms_err | (g_fms_reuse << 8);
             send_rsp(opened, CMD_FM_SIN_STATS, 0u, st, sizeof(st));
             break;
         }

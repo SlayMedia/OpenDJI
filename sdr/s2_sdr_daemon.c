@@ -996,6 +996,7 @@ static s8  g_fm_scope[512];       /* demodulated FM baseband waveform preview */
 static u32 g_last_rms_x10;        /* rms_x10 from most recent process_iq_frame */
 static int g_radio_demod;          /* 1 = use CMD_FM_DEMOD (on-radio), 0 = CMD_IQ_CAPTURE (ARM-side) */
 static u32 g_fms_flags = 2u;
+static int g_fms_keep = 1;             /* CMD_FM_SIN_STREAM a3 bit2: leave the RX ring armed between bursts (re-arming every burst crashes the L1C after ~10 min) */
 static int g_no_fms;
 static u32 g_fms_bw;                /* CMD_FM_SIN_STREAM a2: RX bw code for both scan slots (0 = keep) */               /* --no-fms: keep the Phase 0 I/Q path */      /* CMD_FM_SIN_STREAM a3: bit1 = limiter mode */
 static int g_stream_mode;          /* 1 = CMD_FM_DEMOD_STREAM, 2 = CMD_FM_SIN_STREAM bursts */
@@ -2510,6 +2511,9 @@ int c_main(int argc, char **argv)
                                 u32 nb = parse_hex(line + 8);
                                 g_fms_save = (nb >= 1u && nb <= 16u) ? (int)nb : 8;
                             }
+                        } else if (starts_with(line, "fms-keep ")) {
+                            g_fms_keep = starts_with(line + 9, "on");
+                            out_str(g_fms_keep ? "fms-keep on\n" : "fms-keep off\n");
                         } else if (starts_with(line, "set-demod fms-sin")) {
                             g_radio_demod = 1;
                             g_stream_mode = 2;
@@ -2583,7 +2587,8 @@ int c_main(int argc, char **argv)
             }
             g_fms_hud.freq = cur_freq; g_fms_hud.ch = cur_ch; g_fms_hud.ant = cur_ant;
             g_fms_hud.db = cur_dbm;    g_fms_hud.band = BAND_NAMES[cur_band];
-            struct odji_req req = { ODJI_MAGIC, CMD_FM_SIN_STREAM, FMS_BURST, amask, g_fms_bw, g_fms_flags };
+            struct odji_req req = { ODJI_MAGIC, CMD_FM_SIN_STREAM, FMS_BURST, amask, g_fms_bw,
+                                    g_fms_flags | (g_fms_keep ? 4u : 0u) };
             int ok = bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000) == (s64)sizeof(req) &&
                      bulk_read_exact(fd, (u8 *)&rsp, sizeof(rsp), 5000) == 0 &&
                      rsp.magic == ODJI_MAGIC && rsp.cmd == CMD_FM_SIN_STREAM &&

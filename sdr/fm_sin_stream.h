@@ -187,6 +187,8 @@ static void odji_fms_tx_task(void *arg)
     }
 }
 
+static uint32_t g_fms_ring_live;   /* DUMP_CTL value of a ring left running, 0 = none */
+static volatile uint32_t g_fms_reuse; /* streams that reused a running ring */
 static void run_fm_sin_stream(void *dev, uint32_t total, uint32_t ant_mask,
                               uint32_t bw_code, uint32_t flags)
 {
@@ -207,28 +209,45 @@ static void run_fm_sin_stream(void *dev, uint32_t total, uint32_t ant_mask,
     const uint32_t ring_base = IQ_DUMP_DST;
     const uint32_t ring_len  = 0x001e0000u;          /* 245760 samples, 16 ms */
 
-    /* Arm the continuous ring: same sequence as CMD_IQ_DEMOD_S8 / STREAM_RAW. */
-    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
-    REG32(base + 0x38u) = 1u;
-    __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
-    REG32(base + 0x38u) = 0u;
-    REG32(base + 0x20u) = 0x55aau;
-    REG32(base + 0x24u) = 0x00103100u;               /* post-filter tap */
-    REG32(base + 0x28u) = ring_len;
-    REG32(base + 0x2cu) = ring_base;
-    (void)REG32(base + 0x5cu);
-    REG32(base + 0x5cu) = 0u;
-    REG32(base + 0x30u) = 1u;
-    __asm__ volatile("isb sy\n\tdsb sy\n\t" ::: "memory");
-    REG32(base + 0x30u) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x04u) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x08u) = 0xffffu;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x0cu) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x10u) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x14u) = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL + 0x20u) = 0u;
-    __asm__ volatile("dsb sy\n\t" ::: "memory");
-    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 1u | (1u << 8) | (ant_mask << 16);
+    /* flags bit2: keep the ring running across streams.  Re-arming the dump
+     * engine for every 0.5 s host burst (and resetting it in between) races
+     * the stock L1C's own periodic RX capture; after ~10 min of that the L1C
+     * asserts and RX is dead until the radio is rebooted.  With bit2 the ring
+     * is armed once and left running; a later stream only re-arms when the
+     * engine no longer holds exactly our configuration. */
+    const uint32_t ctl_want = 1u | (1u << 8) | (ant_mask << 16);
+    int keep = (flags & 4u) != 0u;
+    int armed = keep && g_fms_ring_live == ctl_want &&
+                REG32(L1C_RXDFE_DUMP_CTL + 0x00u) == ctl_want &&
+                REG32(base + 0x24u) == 0x00103100u &&
+                REG32(base + 0x28u) == ring_len &&
+                REG32(base + 0x2cu) == ring_base;
+    g_fms_ring_live = 0u;
+    if (!armed) {
+        /* Arm the continuous ring: same sequence as CMD_IQ_DEMOD_S8 / STREAM_RAW. */
+        REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
+        REG32(base + 0x38u) = 1u;
+        __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+        REG32(base + 0x38u) = 0u;
+        REG32(base + 0x20u) = 0x55aau;
+        REG32(base + 0x24u) = 0x00103100u;               /* post-filter tap */
+        REG32(base + 0x28u) = ring_len;
+        REG32(base + 0x2cu) = ring_base;
+        (void)REG32(base + 0x5cu);
+        REG32(base + 0x5cu) = 0u;
+        REG32(base + 0x30u) = 1u;
+        __asm__ volatile("isb sy\n\tdsb sy\n\t" ::: "memory");
+        REG32(base + 0x30u) = 0u;
+        REG32(L1C_RXDFE_DUMP_CTL + 0x04u) = 0u;
+        REG32(L1C_RXDFE_DUMP_CTL + 0x08u) = 0xffffu;
+        REG32(L1C_RXDFE_DUMP_CTL + 0x0cu) = 0u;
+        REG32(L1C_RXDFE_DUMP_CTL + 0x10u) = 0u;
+        REG32(L1C_RXDFE_DUMP_CTL + 0x14u) = 0u;
+        REG32(L1C_RXDFE_DUMP_CTL + 0x20u) = 0u;
+        __asm__ volatile("dsb sy\n\t" ::: "memory");
+        REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 1u | (1u << 8) | (ant_mask << 16);
+    }
+    if (armed) g_fms_reuse++;
 
     struct odji_rsp hdr = { ODJI_MAGIC, CMD_FM_SIN_STREAM, XTASK_GET_TICK(), total };
     if (usb_send_all(dev, (const uint8_t *)&hdr, sizeof(hdr)) < 0) goto stop;
@@ -374,9 +393,13 @@ static void run_fm_sin_stream(void *dev, uint32_t total, uint32_t ant_mask,
     for (uint32_t w = 0; w < 3000u && g_fms_rd != g_fms_wr; w++) VTASK_DELAY(1);
 
 stop:
-    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
-    REG32(base + 0x38u) = 1u;
-    __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+    if (keep && !g_fms_err) {
+        g_fms_ring_live = ctl_want;                 /* leave it running */
+    } else {
+        REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
+        REG32(base + 0x38u) = 1u;
+        __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+    }
     g_fms_dev = NULL;
 }
 
