@@ -94,6 +94,12 @@ static void odji_handler(const char *arg, void *data, unsigned sz) {
             fastboot_fail("bad addr");
             return;
         }
+        /* Aligned, inside a known register/memory window (s2_addr_guard.h):
+         * a stray address would otherwise bus-fault the M7. */
+        if ((addr & 3u) != 0u || !s2_is_reg_read_allowed(addr, 4u)) {
+            fastboot_fail("read not allowed");
+            return;
+        }
         uint32_t val = *(volatile uint32_t *)addr;
         char buf[16];
         fmt_hex8(buf, val);
@@ -125,6 +131,12 @@ static void odji_handler(const char *arg, void *data, unsigned sz) {
         uint32_t addr = 0, len = 0;
         if (parse_hex(&p, &addr) != 0 || parse_hex(&p, &len) != 0 || len == 0) {
             fastboot_fail("bad rd args");
+            return;
+        }
+        /* A block read past the CP shared-memory window resets the chip; keep
+         * reads inside the LK-allowed ranges (s2_addr_guard.h). */
+        if (!s2_is_lk_read_allowed(addr, len)) {
+            fastboot_fail("read not allowed");
             return;
         }
         /* Fastboot DATA<len8> packet, then raw bulk IN payload, then OKAY */
