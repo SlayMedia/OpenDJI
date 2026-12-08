@@ -948,7 +948,8 @@ static s8  g_fm_scope[512];       /* demodulated FM baseband waveform preview */
 static u32 g_last_rms_x10;        /* rms_x10 from most recent process_iq_frame */
 static int g_radio_demod;          /* 1 = use CMD_FM_DEMOD (on-radio), 0 = CMD_IQ_CAPTURE (ARM-side) */
 static u32 g_fms_flags = 2u;
-static int g_no_fms;               /* --no-fms: keep the Phase 0 I/Q path */      /* CMD_FM_SIN_STREAM a3: bit1 = limiter mode */
+static int g_no_fms;
+static u32 g_fms_bw;                /* CMD_FM_SIN_STREAM a2: RX bw code for both scan slots (0 = keep) */               /* --no-fms: keep the Phase 0 I/Q path */      /* CMD_FM_SIN_STREAM a3: bit1 = limiter mode */
 static int g_stream_mode;          /* 1 = CMD_FM_DEMOD_STREAM, 2 = CMD_FM_SIN_STREAM bursts */
 static u32 g_scan_rms[11][8];     /* x100 RMS from last channel scan */
 static s32 g_scan_db[11][8];      /* estimated dBm from last channel scan */
@@ -1425,6 +1426,8 @@ static void update_scan_mask_hex(void)
 }
 
 /* ---- Write atomic /data/local/tmp/odji/analog.status ---- */
+static int g_rx_dead;                /* RXDFE dump ring stopped producing (radio RX off) */
+
 static void write_analog_status(int link, s32 signal_db, u32 frames, u32 uptime_s)
 {
     char buf[512], *p = buf;
@@ -1440,6 +1443,7 @@ static void write_analog_status(int link, s32 signal_db, u32 frames, u32 uptime_
     p = buf_str(p, "air_sw=s2-ap-hook-b4\n");
     p = buf_str(p, "air_hw=Sparrow2-RXDFE\n");
     p = buf_str(p, "scan_mask="); p = buf_str(p, g_scan_mask_hex);     p = buf_str(p, "\n");
+    p = buf_str(p, g_rx_dead ? "rx_ring=dead\n" : "rx_ring=ok\n");
     write_file_atomic(PATH_ANALOG_TMP, PATH_ANALOG_ST, buf, (size_t)(p - buf));
 }
 
@@ -2432,6 +2436,9 @@ int c_main(int argc, char **argv)
                                 rsp.status == 0u)
                                 write_file_atomic(ODJI_DIR "/peek.tmp", ODJI_DIR "/peek.bin",
                                                   g_iq_buf, rsp.len);
+                        } else if (starts_with(line, "fms-bw ")) {
+                            u32 bw = parse_hex(line + 7);
+                            g_fms_bw = (bw <= 6u) ? bw : 0u;
                         } else if (starts_with(line, "fms-save")) {
                             g_fms_save = 8;
                         } else if (starts_with(line, "set-demod fms-sin")) {
@@ -2507,7 +2514,7 @@ int c_main(int argc, char **argv)
             }
             g_fms_hud.freq = cur_freq; g_fms_hud.ch = cur_ch; g_fms_hud.ant = cur_ant;
             g_fms_hud.db = cur_dbm;    g_fms_hud.band = BAND_NAMES[cur_band];
-            struct odji_req req = { ODJI_MAGIC, CMD_FM_SIN_STREAM, FMS_BURST, amask, 0u, g_fms_flags };
+            struct odji_req req = { ODJI_MAGIC, CMD_FM_SIN_STREAM, FMS_BURST, amask, g_fms_bw, g_fms_flags };
             int ok = bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000) == (s64)sizeof(req) &&
                      bulk_read_exact(fd, (u8 *)&rsp, sizeof(rsp), 5000) == 0 &&
                      rsp.magic == ODJI_MAGIC && rsp.cmd == CMD_FM_SIN_STREAM &&
@@ -2565,9 +2572,30 @@ int c_main(int argc, char **argv)
             u32 fst[11];
             int have_st = 0;
             int burst_ok = ok && received == rsp.len;
-            if (burst_ok && (fms_bursts & 3u) == 0u &&
-                s2_cmd(fd, CMD_FM_SIN_STATS, 0, 0, 0, 0, &rsp, (u8 *)fst, sizeof(fst), 2000) == 0)
+            if (burst_ok &&
+                s2_cmd(fd, CMD_FM_SIN_STATS, 0, 0, 0, 0, &rsp, (u8 *)fst, sizeof(fst), 2000) == 0 &&
+                rsp.len == sizeof(fst))
                 have_st = 1;
+            /* The radio's RX can stop (seen after ~20 min on the bench: the
+             * dump ring write pointer stops, the hook pads the burst with gap
+             * markers). Flag it for the UI and back off; a hook bring-up is
+             * what restores it. */
+            static u32 fms_dead_run;
+            if (have_st) {
+                if (fst[3] == 0u) {
+                    if (++fms_dead_run == 2u) {
+                        err_str("fms: RX ring stopped (hook produced no samples); needs radio bring-up\n");
+                        g_rx_dead = 1;
+                        write_analog_status(0, cur_dbm, frames,
+                                            (u32)((now_us() - t_start) / 1000000ULL));
+                    }
+                    if (fms_dead_run >= 2u) sleep_ms(1000);
+                } else {
+                    if (g_rx_dead) err_str("fms: RX ring running again\n");
+                    fms_dead_run = 0;
+                    g_rx_dead = 0;
+                }
+            }
             if (!burst_ok) {
                 fms_fail++;
                 err_str("fms: burst failed, reopening\n");
