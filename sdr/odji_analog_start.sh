@@ -18,6 +18,13 @@
 
 set -euo pipefail
 
+# On Git Bash / MSYS2 (Windows), POSIX->Windows arg conversion rewrites bare
+# device paths like /data/local/tmp into C:/Program Files/Git/data/... when
+# passed to adb.exe. Exclude /data-prefixed args so device destinations stay
+# literal, while local source paths (/c/Users/...) still convert correctly.
+# Harmless on Linux/macOS (the var is simply ignored).
+export MSYS2_ARG_CONV_EXCL="/data"
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 ADB="${ADB:-adb}"
@@ -163,6 +170,12 @@ adb_sh "touch /data/local/tmp/odji/menu-inject-on"
 
 echo "[5/5] Starting s2_sdr_daemon on N3..."
 adb_sh '
+    # Ask a running daemon to quit cleanly first: killing it mid-transfer
+    # can wedge the hook USB pipe. Kill only if it does not exit.
+    if pidof s2_sdr_daemon >/dev/null 2>&1; then
+        echo quit >> /data/local/tmp/odji/analog.cmd
+        i=0; while pidof s2_sdr_daemon >/dev/null 2>&1 && [ $i -lt 20 ]; do sleep 0.5; i=$((i+1)); done
+    fi
     pkill -x s2_sdr_daemon 2>/dev/null || killall s2_sdr_daemon 2>/dev/null || true
     sleep 0.2
     nohup /data/local/tmp/s2_sdr_daemon --daemon >/data/local/tmp/odji/sdr-daemon.log 2>&1 </dev/null &

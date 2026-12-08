@@ -367,6 +367,44 @@ int main(int argc, char **argv)
         free(iq);
     }
 
+    /* Test 4: gapped burst capture (what s2_sdr_daemon really feeds): 16.27 ms
+     * bursts (249,856 samples) with irregular gaps between them. With
+     * fm_cvbs_begin_burst each burst re-aligns to its own V-sync, so the frame
+     * must come out clean; without it the line count runs on across gaps. */
+    {
+        uint32_t nsamp = 0;
+        int16_t *iq = synthesize_ntsc_fm_iq(ref_img, 15360000u, 8, 25.0f, 60000.0f, 4000000.0f, 1, &nsamp);
+        static uint32_t pend[(CVBS_OUT_H_MAX + 32) * CVBS_OUT_W];
+        static fm_cvbs_demod_t da, db;   /* a = aligned, b = control */
+        fm_cvbs_init(&da, 15360000u, 0);
+        fm_cvbs_init(&db, 15360000u, 0);
+        da.pending_rows = pend;
+        da.pending_cap = CVBS_OUT_H_MAX + 32;
+        const uint32_t burst = 249856u;
+        const uint32_t gaps[] = { 0u, 123457u, 211111u, 98765u, 176543u };
+        uint32_t pos = 0;
+        int nb = 0;
+        for (unsigned g = 0; g < sizeof(gaps) / sizeof(gaps[0]); g++) {
+            pos += gaps[g];
+            if (pos + burst > nsamp) break;
+            fm_cvbs_begin_burst(&da);
+            fm_cvbs_process_i16(&da, iq + 2u * pos, burst);
+            fm_cvbs_process_i16(&db, iq + 2u * pos, burst);
+            if (getenv("T4DBG")) printf("  burst %d pos=%u vsync=%u unknown=%d cur_line=%d hs=%u lines_last=%d ctl_hs=%u ctl_vs=%u lvl=%.3f/%.3f thrL=%.3f\n", nb, pos, da.vsync_count, da.line_unknown, da.cur_line, da.hsync_count, da.lines_last_field, db.hsync_count, db.vsync_count, da.sync_level, da.white_level, da.sync_thr_locked);
+            pos += burst;
+            nb++;
+        }
+        double pa = compute_luma_psnr(ref_img, da.fb);
+        double pb = compute_luma_psnr(ref_img, db.fb);
+        printf("TEST4 15.36M gapped bursts x%d:        aligned psnr=%.2fdB  (unaligned control %.2fdB)\n",
+               nb, pa, pb);
+        if (nb < 4 || pa < 20.0 || pa < pb) {
+            fprintf(stderr, "FAIL TEST4\n");
+            failures++;
+        }
+        free(iq);
+    }
+
     if (ppm_out) {
         save_quad_ppm(ppm_out, ref_img, out_25db, out_10db, out_768m);
         printf("Wrote 4-panel visual verification PPM: %s\n", ppm_out);

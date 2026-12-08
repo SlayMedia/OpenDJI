@@ -77,6 +77,14 @@ typedef struct {
     uint32_t fb[CVBS_OUT_W * CVBS_OUT_H_MAX];
     int      out_h;            /* 240 for NTSC, 288 for PAL */
 
+    /* Capture-burst alignment (see fm_cvbs_begin_burst). While line_unknown
+     * is set, decoded lines go to pending_rows (caller-owned, may be NULL)
+     * and are placed into fb once the burst's V-sync fixes their line number. */
+    int       line_unknown;
+    int       since_hsync;     /* samples since the last accepted H-sync */
+    uint32_t *pending_rows;    /* pending_cap x CVBS_OUT_W ARGB, or NULL */
+    int       pending_cap;
+
     /* Telemetry / lock diagnostics */
     uint32_t hsync_count;
     uint32_t vsync_count;
@@ -96,6 +104,13 @@ int fm_cvbs_process_i16(fm_cvbs_demod_t *d, const int16_t *iq, uint32_t count);
 /* Process interleaved signed 8-bit I/Q pairs (count = number of complex samples).
  * Returns number of complete video fields finished during this call. */
 int fm_cvbs_process_i8(fm_cvbs_demod_t *d, const int8_t *iq, uint32_t count);
+
+/* Call before feeding a capture that is NOT contiguous with the previous
+ * samples (burst capture). Drops the stale line phase and holds new lines
+ * until this burst's V-sync tells where they belong in the field, so a burst
+ * that starts mid-field paints its lines at the right rows instead of
+ * continuing the previous burst's line count. */
+void fm_cvbs_begin_burst(fm_cvbs_demod_t *d);
 
 /* Convenience helper: scale active field (640 x out_h) into a target 640x360 ARGB canvas. */
 void fm_cvbs_blit_640x360(const fm_cvbs_demod_t *d, uint32_t *dst_argb, int dst_stride_px);

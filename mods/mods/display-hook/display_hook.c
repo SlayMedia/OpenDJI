@@ -45,6 +45,39 @@ void odji_display_hook_set_pre_push(void (*cb)(void))
     g_pre_push = cb;
 }
 
+/* Analog video owns the screen: while the overlay keeps this heartbeat fresh,
+ * the UI's own pushes (wallpaper, stock widgets) are recorded but not shown,
+ * and only the overlay's repush (video already copied in) reaches the panel.
+ * That removes the wallpaper flashing between video frames. The heartbeat
+ * expires after 250 ms, so if the overlay stops or crashes the stock UI is
+ * back on screen by itself. */
+#include <time.h>
+static volatile long g_vid_hb_ms;
+static volatile unsigned long g_held, g_fwd_live_gap; /* diagnostics */
+static volatile long g_last_hb_set;
+static long dh_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+__attribute__((visibility("default")))
+void odji_display_hook_video_heartbeat(int live)
+{
+    long now = dh_now_ms();
+    if (live && g_last_hb_set && (g_vid_hb_ms == 0 || now - g_last_hb_set >= 250))
+        g_fwd_live_gap++; /* video was live, lapsed, came back */
+    g_vid_hb_ms = live ? now : 0;
+    if (live) g_last_hb_set = now;
+}
+static int dh_video_owns(void)
+{
+    long hb = g_vid_hb_ms;
+    /* Never hold the UI until one real push has given us a buffer to
+     * repush into; otherwise the screen would stay on its last stock frame. */
+    return g_have_args && hb != 0 && dh_now_ms() - hb < 250;
+}
+
 /* Pure helper for the host test: forward one call and count it. */
 int dh_forward(dh_push_fn real, void *h, int plane, void *buf,
                volatile unsigned long *count)
@@ -60,6 +93,21 @@ __attribute__((visibility("default")))
 int duss_hal_display_push_frame(void *display_handle, int plane_id,
                                 void *frame_buf)
 {
+    if (dh_video_owns()) {
+        /* Hold the UI's render thread here while video owns the screen.
+         * Returning (even paced at 60 Hz) let it keep drawing wallpaper into
+         * the buffers, including the one being shown, so it still flashed.
+         * Parked here it draws nothing. Capped at 2 s per call so a stuck
+         * heartbeat can never wedge the UI; when video stops the push goes
+         * through normally. The repush target is deliberately not updated
+         * while held: it stays the last buffer the UI finished before video
+         * took over, which the overlay fills with video. */
+        g_pushes++;
+        g_held++;
+        long t0 = dh_now_ms();
+        while (dh_video_owns() && dh_now_ms() - t0 < 2000) usleep(16000);
+        if (dh_video_owns()) return 0;
+    }
     g_last_handle = display_handle;
     g_last_plane = plane_id;
     g_last_buf = frame_buf;
@@ -82,6 +130,136 @@ int odji_display_hook_repush(void)
     return rc;
 }
 
+#ifndef ODJI_DISPLAY_HOOK_TEST
+/* ---- Diagnostic pass-through tracing of the other display HAL calls ----
+ * Finds what the stock UI's screen saver uses (it does not go through
+ * push_frame). All aarch64 integer/pointer args are in x0..x7, so forwarding
+ * eight u64 values is transparent for these C functions. Logs the first 200
+ * calls of each kind with a monotonic timestamp; never changes behaviour. */
+typedef long (*dh_gen_fn)(unsigned long, unsigned long, unsigned long, unsigned long,
+                          unsigned long, unsigned long, unsigned long, unsigned long);
+static void dh_trace_log(const char *name, long rc, unsigned long a0, unsigned long a1,
+                         unsigned long a2, unsigned long a3, unsigned long a4)
+{
+    FILE *f = fopen("/data/local/tmp/odji/display-trace.log", "a");
+    if (!f) return;
+    fprintf(f, "%ld %s(%lx,%lx,%lx,%lx,%lx)=%ld\n", dh_now_ms(), name, a0, a1, a2, a3, a4, rc);
+    fclose(f);
+}
+/* The real pointer is resolved in a constructor so the first traced call
+ * makes no dlsym call (which could clobber FP argument registers) before
+ * forwarding. */
+#define DH_TRACE(fname)                                                                \
+    static dh_gen_fn g_r_##fname;                                                      \
+    __attribute__((constructor)) static void dh_init_##fname(void)                     \
+    { g_r_##fname = (dh_gen_fn)dlsym(RTLD_NEXT, #fname); }                             \
+    __attribute__((visibility("default")))                                             \
+    long fname(unsigned long a0, unsigned long a1, unsigned long a2, unsigned long a3, \
+               unsigned long a4, unsigned long a5, unsigned long a6, unsigned long a7) \
+    {                                                                                  \
+        dh_gen_fn real = g_r_##fname;                                                  \
+        static int n;                                                                  \
+        if (!real) real = g_r_##fname = (dh_gen_fn)dlsym(RTLD_NEXT, #fname);           \
+        long rc = real ? real(a0, a1, a2, a3, a4, a5, a6, a7) : -1;                    \
+        if (n < 200) { n++; dh_trace_log(#fname, rc, a0, a1, a2, a3, a4); }            \
+        return rc;                                                                     \
+    }
+DH_TRACE(duss_hal_display_plane_blending_set)
+DH_TRACE(duss_hal_display_plane_crop_set)
+DH_TRACE(duss_hal_display_plane_scale_set)
+DH_TRACE(duss_hal_display_aquire_plane)
+DH_TRACE(duss_hal_display_release_plane)
+DH_TRACE(duss_hal_display_output_src_set)
+DH_TRACE(duss_hal_display_port_enable)
+DH_TRACE(duss_hal_display_rotate_set)
+DH_TRACE(duss_hal_display_timing_set)
+/* Idle-state gate. Seen on device: 30 s after the last input the idle manager
+ * calls OnSetState(this, 1, ...) on both the Mx and Du objects and the screen
+ * saver dialog opens (loadNextBitmap every 30 s). State 1 = screen saver.
+ * While analog video compositing is enabled (video-on flag) the transition to
+ * state 1 is dropped, so the UI stays in its active state under the video.
+ * Every other state change (sleep, suspend, alarm, overheat...) passes
+ * through untouched, as does everything when video-on is absent. */
+#define DH_STATE_GATE(fname)                                                           \
+    static dh_gen_fn g_r_##fname;                                                      \
+    __attribute__((constructor)) static void dh_init_##fname(void)                     \
+    { g_r_##fname = (dh_gen_fn)dlsym(RTLD_NEXT, #fname); }                             \
+    __attribute__((visibility("default")))                                             \
+    long fname(unsigned long a0, unsigned long a1, unsigned long a2, unsigned long a3, \
+               unsigned long a4, unsigned long a5, unsigned long a6, unsigned long a7) \
+    {                                                                                  \
+        dh_gen_fn real = g_r_##fname;                                                  \
+        if (!real) real = g_r_##fname = (dh_gen_fn)dlsym(RTLD_NEXT, #fname);           \
+        if ((a1 & 0xffffffffUL) == 1UL &&                                              \
+            access("/data/local/tmp/odji/video-on", F_OK) == 0) {                      \
+            dh_trace_log(#fname " BLOCKED screen-saver", 0, a0, a1, a2, a3, 0);        \
+            return 0;                                                                  \
+        }                                                                              \
+        long rc = real ? real(a0, a1, a2, a3, a4, a5, a6, a7) : 0;                     \
+        dh_trace_log(#fname, rc, a0, a1, a2, a3, 0);                                   \
+        return rc;                                                                     \
+    }
+/* Idle-manager / screen-saver calls in libew_gls.so (PLT-bound, so these
+ * pass-through wrappers see them): logged to learn the state numbering. */
+DH_STATE_GATE(MxPowerManagementIdleManager_OnSetState)
+/* Screen-saver timeout override. The stock UI calls this with the user's
+ * screen-saver delay in ms (seen: 0x7530 = 30 s) at start-up and on changes.
+ * While analog video compositing is enabled (the video-on flag), the
+ * delay is raised to 24 h so the screen saver never covers analog video; the
+ * call is otherwise passed through untouched, and a power cycle (stock UI,
+ * no mods) uses the normal setting. */
+static dh_gen_fn g_r_sst;
+__attribute__((constructor)) static void dh_init_sst(void)
+{ g_r_sst = (dh_gen_fn)dlsym(RTLD_NEXT, "MxPowerManagementIdleManager_OnSetScreenSaverTimeout"); }
+__attribute__((visibility("default")))
+long MxPowerManagementIdleManager_OnSetScreenSaverTimeout(
+    unsigned long a0, unsigned long a1, unsigned long a2, unsigned long a3,
+    unsigned long a4, unsigned long a5, unsigned long a6, unsigned long a7)
+{
+    dh_gen_fn real = g_r_sst;
+    if (!real) real = g_r_sst = (dh_gen_fn)dlsym(RTLD_NEXT,
+                                   "MxPowerManagementIdleManager_OnSetScreenSaverTimeout");
+    unsigned long req = a1;
+    if (access("/data/local/tmp/odji/video-on", F_OK) == 0 && (a1 & 0xffffffffUL) != 0)
+        a1 = 86400000UL; /* 24 h */
+    long rc = real ? real(a0, a1, a2, a3, a4, a5, a6, a7) : 0;
+    dh_trace_log("ScreenSaverTimeout(req->set)", rc, req, a1, 0, 0, 0);
+    return rc;
+}
+DH_TRACE(MxPowerManagementIdleManager_Wake)
+DH_TRACE(MxPowerManagementIdleManager_Tick)
+DH_TRACE(MxPowerManagementIdleManager_EnterBusy)
+DH_TRACE(MxPowerManagementIdleManager_RetireBusy)
+DH_STATE_GATE(DuPowerManagementIdleManager_OnSetState)
+DH_TRACE(DuPowerManagementIdleManager_EnterBusy)
+DH_TRACE(DuPowerManagementIdleManager_RetireBusy)
+DH_TRACE(DuScreenSaverDialog__Init)
+DH_TRACE(DuScreenSaverDialog_loadNextBitmap)
+
+/* ---- Keep the stock screen saver away while analog video owns the screen ----
+ * The UI's idle manager (libew_gls.so, Embedded Wizard) advances its screen
+ * saver / sleep timers from onTick, called through the PLT, so it can be
+ * interposed. While the video heartbeat is fresh the tick is swallowed (the
+ * idle clock stands still, as it does in DJI's own live view); otherwise it is
+ * forwarded unchanged. Counts are written to the state file. */
+static volatile unsigned long g_tick_fwd, g_tick_held;
+#define DH_IDLE_GATE(fname)                                                            \
+    static dh_gen_fn g_r_##fname;                                                      \
+    __attribute__((constructor)) static void dh_init_##fname(void)                     \
+    { g_r_##fname = (dh_gen_fn)dlsym(RTLD_NEXT, #fname); }                             \
+    __attribute__((visibility("default")))                                             \
+    long fname(unsigned long a0, unsigned long a1, unsigned long a2, unsigned long a3, \
+               unsigned long a4, unsigned long a5, unsigned long a6, unsigned long a7) \
+    {                                                                                  \
+        dh_gen_fn real = g_r_##fname;                                                  \
+        if (!real) real = g_r_##fname = (dh_gen_fn)dlsym(RTLD_NEXT, #fname);           \
+        if (dh_video_owns()) { g_tick_held++; return 0; }                              \
+        g_tick_fwd++;                                                                  \
+        return real ? real(a0, a1, a2, a3, a4, a5, a6, a7) : 0;                        \
+    }
+DH_IDLE_GATE(MxPowerManagementIdleManager_onTick)
+DH_IDLE_GATE(DuPowerManagementIdleManager_onTick)
+#endif
 #ifndef ODJI_DISPLAY_HOOK_TEST
 static void dh_log(const char *fmt, ...)
 {
@@ -109,7 +287,9 @@ static void dh_write_state(void)
 {
     FILE *f = fopen(DH_STATE, "w");
     if (!f) return;
-    fprintf(f, "pushes=%lu real=%p\n", g_pushes, (void *)g_real);
+    fprintf(f, "pushes=%lu held=%lu relive=%lu owns=%d args=%d tick_fwd=%lu tick_held=%lu real=%p\n",
+            g_pushes, g_held, g_fwd_live_gap, dh_video_owns(), g_have_args, g_tick_fwd, g_tick_held,
+            (void *)g_real);
     fclose(f);
 }
 

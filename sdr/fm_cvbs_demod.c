@@ -86,6 +86,7 @@ void fm_cvbs_init(fm_cvbs_demod_t *d, uint32_t sample_rate_hz, int enable_color)
     d->level_init  =  0.0f;
     d->line_pos    =  0.0f;
     d->cur_line    =  0;
+    d->since_hsync = 0x40000000;
 }
 
 /* Render one completed scanline from d->line_buf[0 .. d->line_len-1] into d->fb */
@@ -96,8 +97,17 @@ static void decode_scanline(fm_cvbs_demod_t *d)
     const int active_h     = is_pal ? 288 : 240;
     d->out_h = active_h;
 
-    int y = d->cur_line - first_active;
-    if (y < 0 || y >= active_h || d->line_len < 64) return;
+    if (d->line_len < 64) return;
+    uint32_t *row;
+    if (d->line_unknown) {
+        /* Burst not yet V-sync aligned: park the line by its index in the burst */
+        if (!d->pending_rows || d->cur_line < 0 || d->cur_line >= d->pending_cap) return;
+        row = &d->pending_rows[d->cur_line * CVBS_OUT_W];
+    } else {
+        int y = d->cur_line - first_active;
+        if (y < 0 || y >= active_h) return;
+        row = &d->fb[y * CVBS_OUT_W];
+    }
 
     const float fs = (float)d->sample_rate_hz;
     const float us_to_s = fs * 1e-6f;
@@ -194,8 +204,6 @@ static void decode_scanline(fm_cvbs_demod_t *d)
     const float sc_half_f = 0.5f * fs / fsc;
     const int   sc_margin = (int)sc_half_f + 2;
 
-    uint32_t *row = &d->fb[y * CVBS_OUT_W];
-
     /* Simple boxcar chroma LPF over 1 subcarrier cycle + LPF rolloff gain comp (1.22x) */
     float u_filt = 0.0f, v_filt = 0.0f;
 
@@ -251,6 +259,45 @@ static void decode_scanline(fm_cvbs_demod_t *d)
             row[x] = 0xff000000u | (g8 << 16) | (g8 << 8) | g8;
         }
     }
+}
+
+/* Place the n lines parked during an unaligned burst: they are the last n
+ * lines of a field, so line i of them is field line (field_lines - n + i). */
+static void commit_pending(fm_cvbs_demod_t *d, int n)
+{
+    if (!d->pending_rows || n <= 0) return;
+    if (n > d->pending_cap) n = d->pending_cap;
+    const int is_pal = (d->detected_std == CVBS_STD_PAL);
+    const int first_active = is_pal ? 23 : 20;
+    const int active_h     = is_pal ? 288 : 240;
+    int field_lines = is_pal ? 312 : 262;
+    if (d->lines_last_field > 200 && d->lines_last_field < 350) field_lines = d->lines_last_field;
+    for (int i = 0; i < n; i++) {
+        int y = field_lines - n + i - first_active;
+        if (y < 0 || y >= active_h) continue;
+        const uint32_t *src = &d->pending_rows[i * CVBS_OUT_W];
+        uint32_t *dst = &d->fb[y * CVBS_OUT_W];
+        for (int x = 0; x < CVBS_OUT_W; x++) dst[x] = src[x];
+    }
+}
+
+void fm_cvbs_begin_burst(fm_cvbs_demod_t *d)
+{
+    /* Level tracking (sync/white) carries over: same transmitter, same gain.
+     * Line phase does not: the gap between bursts is an unknown time. */
+    d->prev_i = 0;
+    d->prev_q = 0;
+    d->line_len = 0;
+    d->line_pos = 0.0f;
+    d->in_sync = 0;
+    d->sync_run = 0;
+    d->sync_int = 0.0f;
+    d->hsync_locked = 0;
+    d->missed_hsync = 0;
+    d->vsync_cooldown = 0;
+    d->cur_line = 0;
+    d->line_unknown = 1;
+    d->since_hsync = 0x40000000;
 }
 
 /* Core per-sample baseband processor shared by i16 and i8 inputs */
@@ -312,8 +359,11 @@ static inline int process_baseband_sample(fm_cvbs_demod_t *d, float bb)
          * and tighten to [0.78 .. 1.06]*nom once flywheel PLL is locked */
         if (!d->in_sync && d->sync_run >= min_hsync_s) {
             d->in_sync = 1;
+            /* Unlocked: judge spacing from the last *accepted* H-sync, not the
+             * free-running flywheel phase, or a flywheel that drifted out of
+             * phase (e.g. after a burst gap) can reject every real pulse. */
             int min_phase_ok = d->hsync_locked ? (d->line_pos > d->nom_line_samples * 0.78f)
-                                               : (d->line_pos > d->nom_line_samples * 0.55f);
+                                               : (d->since_hsync > (int)(d->nom_line_samples * 0.55f));
             if (min_phase_ok) {
                 /* Trim back to the actual falling edge (sync_run + ~0.35 us sync LPF delay) */
                 int lead = d->sync_run + (int)(fs * 0.35e-6f);
@@ -337,12 +387,22 @@ static inline int process_baseband_sample(fm_cvbs_demod_t *d, float bb)
                 d->hsync_count++;
                 d->hsync_locked = 1;
                 d->missed_hsync = 0;
+                d->since_hsync = 0;
                 if (d->vsync_cooldown > 0) d->vsync_cooldown--;
             }
         }
         /* Broad V-sync pulse detection (>= 13.5 us continuous sync) */
         if (d->sync_run >= vsync_s && d->vsync_cooldown == 0) {
             d->vsync_count++;
+            if (d->line_unknown) {
+                /* First V-sync of a burst: the cur_line lines parked so far were the
+                 * tail of the previous field, ending just before this V-sync. */
+                commit_pending(d, d->cur_line);
+                d->line_unknown = 0;
+                d->cur_line = 0;
+                d->vsync_cooldown = 180;
+                goto vsync_done;
+            }
             d->lines_last_field = d->cur_line;
             if (d->force_std == CVBS_STD_AUTO && d->cur_line > 200 && d->cur_line < 350) {
                 if (d->cur_line > 285) {
@@ -362,6 +422,7 @@ static inline int process_baseband_sample(fm_cvbs_demod_t *d, float bb)
             d->cur_line = 0;
             d->vsync_cooldown = 180;
         }
+    vsync_done:;
     } else {
         d->sync_int -= 2.0f;
         if (d->sync_int <= 0.0f) {
@@ -373,6 +434,7 @@ static inline int process_baseband_sample(fm_cvbs_demod_t *d, float bb)
 
     /* Flywheel free-run if an H-sync pulse was lost in heavy FPV noise */
     d->line_pos += 1.0f;
+    if (d->since_hsync < 0x40000000) d->since_hsync++;
     if (d->line_pos >= d->nom_line_samples * 1.06f) {
         decode_scanline(d);
         d->line_len = 0;
@@ -384,7 +446,8 @@ static inline int process_baseband_sample(fm_cvbs_demod_t *d, float bb)
             d->sync_thr_locked = 0.0f;
         }
         if (d->vsync_cooldown > 0) d->vsync_cooldown--;
-        if (d->cur_line >= (d->detected_std == CVBS_STD_PAL ? 313 : 263)) {
+        if (!d->line_unknown &&
+            d->cur_line >= (d->detected_std == CVBS_STD_PAL ? 313 : 263)) {
             d->cur_line = 0;
             d->frames_completed++;
             field_done = 1;

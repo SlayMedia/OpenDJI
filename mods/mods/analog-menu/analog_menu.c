@@ -53,7 +53,19 @@
 #define AM_FRAME_H 1080
 #define AM_MAX_SURF 8
 
+/* Live SDR canvas produced by s2_sdr_daemon: 640x360 ARGB, 64-byte header.
+ * 640*3 == 1920 and 360*3 == 1080, so it scales 3x to fill the frame exactly. */
+#define AM_VID_W      640
+#define AM_VID_H      360
+#define AM_VID_HDR    64        /* sizeof(struct sdr_canvas_hdr): 16 x u32 */
+#define AM_VID_MAGIC  0x5244534fu  /* "OSDR" */
+
 #define AM_DIR        "/data/local/tmp/odji"
+#define AM_CANVAS_BIN AM_DIR "/sdr-canvas.bin"
+/* Live-video compositing is opt-in: the mod behaves exactly like the stable
+ * menu-only build until this flag file exists, so enabling video can never
+ * leave the goggles without a working menu. */
+#define AM_VID_ON     AM_DIR "/video-on"
 #define AM_FLAG_ON    AM_DIR "/analog-on"
 #define AM_FLAG_TOUCH AM_DIR "/analog-touch"
 #define AM_CONF_FILE  AM_DIR "/analog.conf"
@@ -1845,6 +1857,13 @@ static int g_nsurf;
 static uint32_t *g_backup[AM_MAX_SURF];
 static int g_have[AM_MAX_SURF];
 static uint32_t *g_canvas;
+/* Live analog video: g_vid_fb is the 1920x1080 frame pre-scaled from the SDR
+ * canvas in the worker thread, so the pre-push callback is a plain copy.
+ * g_vid_live is set only while the daemon canvas reports analog mode. */
+static uint32_t *g_vid_fb;
+static volatile int g_vid_live;
+static unsigned g_vid_seq;
+static long g_last_vid_read;
 static am_theme_t g_theme;
 static am_settings_t g_set;
 static am_status_t g_st;
@@ -2063,6 +2082,64 @@ static void am_blit(void)
     am_blit_rect(g_canvas, g_surf, g_nsurf, g_have, &g_panel);
 }
 
+/* Read the daemon's live SDR canvas and, while it reports analog mode, scale
+ * its 640x360 image 3x into the 1920x1080 frame buffer. Runs in the worker
+ * thread (not the display thread) so the per-frame blit stays a plain copy.
+ * Any header mismatch, a short read, or a non-analog mode clears g_vid_live,
+ * which lets the stock (digital) frame pass through untouched. */
+static void am_read_video(void)
+{
+    if (!g_vid_fb) return;
+    FILE *f = fopen(AM_CANVAS_BIN, "rb");
+    if (!f) { g_vid_live = 0; return; }
+    uint32_t hdr[AM_VID_HDR / 4];
+    if (fread(hdr, 4, AM_VID_HDR / 4, f) != AM_VID_HDR / 4) {
+        fclose(f); g_vid_live = 0; return;
+    }
+    /* hdr: [0]=magic [1]=w [2]=h [3]=seq [4]=mode (1=analog) */
+    if (hdr[0] != AM_VID_MAGIC || hdr[1] != AM_VID_W || hdr[2] != AM_VID_H ||
+        hdr[4] != 1u) {
+        fclose(f); g_vid_live = 0; return;
+    }
+    if (hdr[3] == g_vid_seq && g_vid_live) { fclose(f); return; } /* no new frame */
+    static uint32_t src[AM_VID_W * AM_VID_H];
+    size_t got = fread(src, 4, (size_t)AM_VID_W * AM_VID_H, f);
+    fclose(f);
+    if (got != (size_t)AM_VID_W * AM_VID_H) { g_vid_live = 0; return; }
+    /* 3x nearest-neighbour scale, forcing opaque alpha so the compositor
+     * shows the full frame rather than blending it away. */
+    for (int sy = 0; sy < AM_VID_H; sy++) {
+        const uint32_t *srow = src + (long)sy * AM_VID_W;
+        uint32_t *d0 = g_vid_fb + (long)(sy * 3) * AM_FRAME_W;
+        uint32_t *d1 = d0 + AM_FRAME_W;
+        uint32_t *d2 = d1 + AM_FRAME_W;
+        int dx = 0;
+        for (int sx = 0; sx < AM_VID_W; sx++) {
+            uint32_t c = srow[sx] | 0xff000000u;
+            d0[dx] = c; d0[dx + 1] = c; d0[dx + 2] = c;
+            d1[dx] = c; d1[dx + 1] = c; d1[dx + 2] = c;
+            d2[dx] = c; d2[dx + 1] = c; d2[dx + 2] = c;
+            dx += 3;
+        }
+    }
+    g_vid_seq = hdr[3];
+    g_vid_live = 1;
+}
+
+/* Copy the pre-scaled analog frame into every live surface. Full-frame, so it
+ * only runs while analog video is live; digital mode leaves the frame alone. */
+static void am_blit_video(void)
+{
+    if (!g_vid_live || !g_vid_fb || g_nsurf <= 0) return;
+    size_t bytes = (size_t)AM_FRAME_W * AM_FRAME_H * sizeof(uint32_t);
+    for (int i = 0; i < g_nsurf; i++)
+        memcpy((void *)g_surf[i], g_vid_fb, bytes);
+}
+
+/* The pre-push callback must stay light: it runs inside the display HAL's
+ * push path, so heavy work here stalls the push and the UI's watchdog aborts
+ * the process. The full-frame video copy is done from the worker thread
+ * instead (am_blit_video below); here we only repaint the small menu panel. */
 static void am_pre_push(void) { am_blit(); }
 
 static int am_register_pre_push(void)
@@ -2143,6 +2220,36 @@ static void *am_worker(void *arg)
             g_last_scan = ms;
             if (!g_pre_push_registered) am_register_pre_push();
         }
+        /* Live analog video (opt-in). Read + scale + blit all happen on this
+         * worker thread so the display-thread push path stays untouched. The
+         * daemon drives the video; the menu is just an overlay on top. */
+        int vid_enabled = access(AM_VID_ON, F_OK) == 0;
+        if (vid_enabled && ms - g_last_vid_read >= 33) {
+            am_read_video();
+            /* Menu open: copy now, am_paint repaints the panel and repushes.
+             * Menu closed: the copy happens right before our repush below,
+             * so the shown buffer is filled immediately before presenting. */
+            if (g_vid_live && g_nsurf > 0 && access(AM_FLAG_ON, F_OK) == 0)
+                am_blit_video();
+            g_last_vid_read = ms;
+        } else if (!vid_enabled) {
+            g_vid_live = 0;
+        }
+        /* While video is live, tell display-hook to hold back the UI's own
+         * pushes (the wallpaper flashing between frames): only our repush,
+         * with video already copied in, reaches the panel. The heartbeat
+         * lapses after 250 ms, so the stock UI returns if we stop. */
+        {
+            static void (*hb)(int);
+            static int hb_looked;
+            if (!hb_looked && g_pre_push_registered) {
+                hb = (void (*)(int))dlsym(RTLD_DEFAULT,
+                                          "odji_display_hook_video_heartbeat");
+                hb_looked = 1;
+                am_log("video heartbeat %s", hb ? "available" : "missing");
+            }
+            if (hb) hb(g_vid_live && g_nsurf > 0 && g_repush != NULL);
+        }
         int on = access(AM_FLAG_ON, F_OK) == 0;
         g_on = on;
         if (on && !was_on) {
@@ -2187,6 +2294,15 @@ static void *am_worker(void *arg)
             g_ui.scan_running = 0;
         am_paint(on, was_on);
 
+        /* When the menu is closed but analog video is live, am_paint does not
+         * repush, so drive the display ourselves at ~30 Hz. The pre-push
+         * callback blits the latest frame right before each re-present. */
+        if (!on && g_vid_live && g_repush && ms - g_last_repush >= 33) {
+            if (g_nsurf > 0) am_blit_video();
+            g_repush();
+            g_last_repush = ms;
+        }
+
         if (on) {
             if (fd0 < 0) fd0 = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
             if (fd2 < 0) fd2 = open("/dev/input/event2", O_RDONLY | O_NONBLOCK);
@@ -2202,6 +2318,11 @@ static void *am_worker(void *arg)
                 while (syscall(SYS_read, f, &ev, sizeof ev) ==
                        (ssize_t)sizeof ev) {
                     if (ev.type != 1) continue;
+                    /* DIAG: log only KEY events (type 1) — low volume, safe —
+                     * so we can see which node + code the D-pad emits.
+                     * Temporary instrumentation. */
+                    am_log("key node=%d code=%d val=%d",
+                           k, (int)ev.code, (int)ev.value);
                     /* value 1 = press, value 2 = kernel autorepeat. Repeats
                      * make long frequency/brightness edits usable; never let
                      * a repeat hit OK or BACK. */
@@ -2287,6 +2408,11 @@ static void *am_worker(void *arg)
             close(fdt);
             fdt = -1;
         }
+        /* Latch the activation edge: without this, `on && !was_on` fires every
+         * iteration, re-parsing analog.conf (clobbering unsaved value edits),
+         * reloading the theme and pegging the CPU. Set it once per frame so the
+         * activation block runs only on the false->true transition. */
+        was_on = on;
         struct timespec ts = {0, 10 * 1000 * 1000};
         nanosleep(&ts, NULL);
     }
@@ -2299,6 +2425,8 @@ static int am_start(void)
     g_run = 1;
     g_canvas = calloc((size_t)AM_FRAME_W * AM_FRAME_H, sizeof(uint32_t));
     if (!g_canvas) am_log("canvas alloc failed");
+    g_vid_fb = calloc((size_t)AM_FRAME_W * AM_FRAME_H, sizeof(uint32_t));
+    if (!g_vid_fb) am_log("video fb alloc failed");
     am_theme_defaults(&g_theme);
     am_settings_defaults(&g_set);
     am_status_defaults(&g_st);

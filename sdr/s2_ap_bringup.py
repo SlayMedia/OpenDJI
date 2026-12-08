@@ -67,6 +67,7 @@ PROFILES = {
     },
 }
 USB3_CTL = ROOT / "s2_usb3_ctl"
+DIE_PROBE_BIN = ROOT / "die-usb" / "die_probe"
 
 STAGES = [
     ("modem-pub_key",         "/vendor/modem_firmware/sparrow2/bootarea.img"),
@@ -106,7 +107,7 @@ def main() -> int:
     prof = PROFILES[product]
     hook_bin: Path = prof["hook_bin"]
 
-    if not hook_bin.exists() or not USB3_CTL.exists():
+    if not hook_bin.exists() or not USB3_CTL.exists() or not DIE_PROBE_BIN.exists():
         print("ERROR: Run sdr/build.sh first!", file=sys.stderr)
         return 1
 
@@ -115,7 +116,9 @@ def main() -> int:
 
     subprocess.check_call(["adb", "-t", transport, "push", str(hook_bin), "/data/local/tmp/s2_ap_hook.bin"])
     subprocess.check_call(["adb", "-t", transport, "push", str(USB3_CTL), "/data/local/tmp/s2_usb3_ctl"])
+    subprocess.check_call(["adb", "-t", transport, "push", str(DIE_PROBE_BIN), die_probe])
     s2.run_adb(transport, "chmod 755 /data/local/tmp/s2_usb3_ctl", timeout=5.0)
+    s2.run_adb(transport, "chmod 755 /data/local/tmp/die_probe", timeout=5.0)
 
     hook_sz = hook_bin.stat().st_size
     copy_sz = (hook_sz + 0xfff) & ~0xfff
