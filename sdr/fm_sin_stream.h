@@ -31,6 +31,8 @@
 #define FMS_NQ              4u
 #define FMS_SLOT            32768u
 #define FMS_GAP             (-128)
+#define CMD_FM_SIN_TRACE    22u  /* -> u32 n, then n x {out_offset, RF_CUR_NF, link ctx +0x10, E} */
+#define FMS_TRACE_N         64u
 
 static uint8_t           g_fms_q[FMS_NQ][FMS_SLOT];
 static volatile uint32_t g_fms_len[FMS_NQ];
@@ -38,7 +40,12 @@ static volatile uint32_t g_fms_wr;      /* slots published by producer */
 static volatile uint32_t g_fms_rd;      /* slots finished by sender */
 static volatile uint32_t g_fms_err;     /* sender: usb_send_all failed */
 static void *volatile    g_fms_dev;
-static volatile uint32_t g_fms_stats[8];/* laps, drops, gaps, blocks, max_avail, tx_busy_waits, last_E, last_R */
+static volatile uint32_t g_fms_stats[8];
+/* Read-only RF state trace of the last stream: one entry each time the RF
+ * current-nf word or the link-context gain word changes, tagged with the
+ * output byte offset, so the host can line windows up with the video. */
+static uint32_t g_fms_trace[FMS_TRACE_N][4];
+static volatile uint32_t g_fms_trace_n;/* laps, drops, gaps, blocks, max_avail, tx_busy_waits, last_E, last_R */
 
 /* Demodulate `quads` groups of 4 ring samples (8 words, lane 0 = even words).
  * r0=src (32 B aligned), r1=quads, r2=dst, r3=&state{prev word, R}. Returns
@@ -191,6 +198,8 @@ static void run_fm_sin_stream(void *dev, uint32_t total, uint32_t ant_mask,
     if (ant_mask != 0x08u) ant_mask = 0x04u;
     if (bw_code >= 1u && bw_code <= 6u) (void)set_bw_code(bw_code);
     for (uint32_t i = 0; i < 8u; i++) g_fms_stats[i] = 0u;
+    g_fms_trace_n = 0u;
+    uint32_t tr_nf = 0xffffffffu, tr_gain = 0xffffffffu;
     g_fms_err = 0u;
     g_fms_rd = 0u;
     g_fms_wr = 0u;
@@ -322,6 +331,20 @@ static void run_fm_sin_stream(void *dev, uint32_t total, uint32_t ant_mask,
             rd_off += quads * 32u;
             if (rd_off >= ring_len) rd_off = 0u;
             g_fms_stats[3]++;
+            {
+                uint32_t nfw = REG32(L1C_RF_CUR_NF);
+                uint32_t gw  = REG32(G_LINK_CTX_BASE + 0x10u);
+                if ((nfw != tr_nf || gw != tr_gain) && g_fms_trace_n < FMS_TRACE_N) {
+                    uint32_t i = g_fms_trace_n;
+                    g_fms_trace[i][0] = queued + fill;
+                    g_fms_trace[i][1] = nfw;
+                    g_fms_trace[i][2] = gw;
+                    g_fms_trace[i][3] = e;
+                    g_fms_trace_n = i + 1u;
+                }
+                tr_nf = nfw;
+                tr_gain = gw;
+            }
         }
 
         if (fill >= FMS_SLOT || queued + fill >= total || quads == 0u) {

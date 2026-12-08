@@ -2038,6 +2038,15 @@ static void odji_sdr_task(void *arg)
             send_rsp(opened, CMD_FM_SIN_STATS, 0u, st, sizeof(st));
             break;
         }
+        case CMD_FM_SIN_TRACE: {
+            uint32_t n = g_fms_trace_n;
+            if (n > FMS_TRACE_N) n = FMS_TRACE_N;
+            static uint32_t tr[1u + FMS_TRACE_N * 4u];
+            tr[0] = n;
+            for (uint32_t i = 0; i < n * 4u; i++) tr[1u + i] = (&g_fms_trace[0][0])[i];
+            send_rsp(opened, CMD_FM_SIN_TRACE, 0u, tr, (1u + n * 4u) * 4u);
+            break;
+        }
         case CMD_FM_SIN_STREAM: {
             run_fm_sin_stream(opened, req->a0, req->a1, req->a2, req->a3);
             break;

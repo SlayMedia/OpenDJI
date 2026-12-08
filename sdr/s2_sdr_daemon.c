@@ -849,6 +849,54 @@ static int write_file_atomic(const char *tmp_path, const char *final_path, const
     return 0;
 }
 
+/* ---- Canvas publisher without block reallocation ----
+ * write_file_atomic() truncates and re-creates the tmp file every frame; on
+ * the goggles' ext4 (nodelalloc) that costs ~16 ms per 900 KiB canvas, most
+ * of the canvas thread's time.  Instead overwrite a preallocated back buffer
+ * in place and atomically swap it with the canvas (renameat2 RENAME_EXCHANGE):
+ * readers only ever open a complete frame, and the blocks are reused.  Hard
+ * links are refused on the goggles, so no link-based scheme.  Any failure
+ * falls back to write_file_atomic for good. */
+#define PATH_CANVAS_BACK ODJI_DIR "/sdr-canvas.back"
+static s64 g_cback_fd = -1;
+static int g_cback_broken;
+static int write_canvas_fast(const void *buf, size_t len)
+{
+    const char *why = 0;
+    if (g_cback_broken)
+        return write_file_atomic(PATH_CANVAS_TMP, PATH_CANVAS_BIN, buf, len);
+    if (g_cback_fd < 0) {
+        /* First frame: publish normally, then create the back buffer. */
+        if (write_file_atomic(PATH_CANVAS_TMP, PATH_CANVAS_BIN, buf, len) != 0) return -1;
+        g_cback_fd = sys_open(PATH_CANVAS_BACK, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        if (g_cback_fd < 0) { why = "open"; goto broken; }
+        return 0;
+    }
+    size_t off = 0;
+    const u8 *p = (const u8 *)buf;
+    while (off < len) {
+        s64 n = sc6(68 /* pwrite64 */, (u64)g_cback_fd, (u64)(p + off), len - off, off, 0, 0);
+        if (n <= 0) { why = "pwrite"; goto broken; }
+        off += (size_t)n;
+    }
+    /* renameat2(back, canvas, RENAME_EXCHANGE): canvas <-> back atomically.
+     * Our fd keeps pointing at the inode, which is now the canvas; the next
+     * frame must go into the other inode, so reopen the back name. */
+    if (sc6(276 /* renameat2 */, (u64)AT_FDCWD, (u64)PATH_CANVAS_BACK, (u64)AT_FDCWD,
+            (u64)PATH_CANVAS_BIN, 2u /* RENAME_EXCHANGE */, 0) != 0) { why = "renameat2"; goto broken; }
+    sys_close((int)g_cback_fd);
+    g_cback_fd = sys_open(PATH_CANVAS_BACK, O_RDWR, 0);
+    if (g_cback_fd < 0) { why = "reopen"; goto broken; }
+    return 0;
+broken:
+    err_str("canvas: fast publish disabled at ");
+    err_str(why);
+    err_str("\n");
+    g_cback_broken = 1;
+    if (g_cback_fd >= 0) { sys_close((int)g_cback_fd); g_cback_fd = -1; }
+    return write_file_atomic(PATH_CANVAS_TMP, PATH_CANVAS_BIN, buf, len);
+}
+
 /* ---- Fixed-point 256-point Radix-2 FFT + FM Discriminator ---- */
 /* Q15 sin table for angles 0..64 (0..pi/2), generated with round(32767*sin(k*pi/128)) */
 static const s16 SIN_Q15[65] = {
@@ -1099,6 +1147,7 @@ static void mark_dark_rows(fm_cvbs_demod_t *d)
     g_st_vframes++; g_st_rows_ok += ok; g_st_rows_dark += dark;
 }
 
+static u64 g_last_write_us;
 static void render_canvas_src(fm_cvbs_demod_t *src, u32 mode, u32 freq_mhz,
                               const char *band_lbl, u32 ch_num, s32 sig_db, u32 ant_sel,
                               u32 hsync_score, u32 seq, int use_cvbs)
@@ -1129,7 +1178,9 @@ static void render_canvas_src(fm_cvbs_demod_t *src, u32 mode, u32 freq_mhz,
         p = buf_u64(p, src->hsync_count);
         p = buf_str(p, " V"); p = buf_u64(p, src->vsync_count);
         px_text(8, 8, hud, 0xffe8f7ff);
-        write_file_atomic(PATH_CANVAS_TMP, PATH_CANVAS_BIN, &g_canvas, sizeof(g_canvas));
+        u64 tw = now_us();
+        write_canvas_fast(&g_canvas, sizeof(g_canvas));
+        g_last_write_us = now_us() - tw;
         return;
     }
 
@@ -1210,7 +1261,7 @@ static void render_canvas_src(fm_cvbs_demod_t *src, u32 mode, u32 freq_mhz,
         px_fill(538, y + 12u, bw, 10, bcol);
     }
 
-    write_file_atomic(PATH_CANVAS_TMP, PATH_CANVAS_BIN, &g_canvas, sizeof(g_canvas));
+    write_canvas_fast(&g_canvas, sizeof(g_canvas));
 }
 
 
@@ -1223,6 +1274,7 @@ static void render_canvas_src(fm_cvbs_demod_t *src, u32 mode, u32 freq_mhz,
 static fm_cvbs_demod_t g_demod_snap;
 static struct { u32 mode, freq, ch, ant, hs, seq; s32 db; const char *band; } g_wr_args;
 static volatile u32 g_wr_req, g_wr_done;
+static volatile u64 g_wr_us, g_wr_write_us, g_wr_n;   /* writer thread timing */
 static int g_wr_started;
 static u8 g_wr_stack[65536] __attribute__((aligned(16)));
 
@@ -1232,9 +1284,13 @@ static void canvas_writer_main(void)
         u32 r = g_wr_req;
         if (r != g_wr_done) {
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            u64 t0 = now_us();
             render_canvas_src(&g_demod_snap, g_wr_args.mode, g_wr_args.freq, g_wr_args.band,
                               g_wr_args.ch, g_wr_args.db, g_wr_args.ant, g_wr_args.hs,
                               g_wr_args.seq, 1);
+            g_wr_us += now_us() - t0;
+            g_wr_write_us += g_last_write_us;
+            g_wr_n++;
             __atomic_thread_fence(__ATOMIC_RELEASE);
             g_wr_done = r;
         } else {
@@ -2272,7 +2328,9 @@ int c_main(int argc, char **argv)
     u32 cur_freq = 5806u;
     u32 cur_band = 4u;
     u32 cur_ch   = 5u;
-    u32 cur_ant  = 0u;
+    u32 cur_ant  = 0u;            /* 0 = auto (ANT3, mask 0x08), 1 = ANT2 (0x04), 2 = ANT3 (0x08).
+                                    * ANT2 loses ~1/3 of the time to a 480 ms stock-CP cycle;
+                                    * ANT3 is clean (2.5% bad) and ~2.6x the energy on the bench. */
     s32 cur_dbm  = -105;
     u32 frames   = 0u;
     u32 hsync    = 0u;
@@ -2439,8 +2497,19 @@ int c_main(int argc, char **argv)
                         } else if (starts_with(line, "fms-bw ")) {
                             u32 bw = parse_hex(line + 7);
                             g_fms_bw = (bw <= 6u) ? bw : 0u;
+                        } else if (starts_with(line, "fms-trace")) {
+                            /* RF state changes seen during the last fms burst
+                             * (hook cmd 22): {out offset, RF cur nf word, link ctx
+                             * +0x10 word, block E} per change -> fms_trace.bin. */
+                            if (s2_cmd(fd, 22u, 0, 0, 0, 0, &rsp, g_iq_buf, 4096u, 3000) == 0 &&
+                                rsp.status == 0u)
+                                write_file_atomic(ODJI_DIR "/fms_trace.tmp", ODJI_DIR "/fms_trace.bin",
+                                                  g_iq_buf, rsp.len);
                         } else if (starts_with(line, "fms-save")) {
-                            g_fms_save = 8;
+                            {
+                                u32 nb = parse_hex(line + 8);
+                                g_fms_save = (nb >= 1u && nb <= 16u) ? (int)nb : 8;
+                            }
                         } else if (starts_with(line, "set-demod fms-sin")) {
                             g_radio_demod = 1;
                             g_stream_mode = 2;
@@ -2466,7 +2535,7 @@ int c_main(int argc, char **argv)
                             /* Same window + antenna as the live analog loop, so a saved
                              * capture can be replayed through the decoder offline. */
                             if (s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, ANALOG_IQ_BYTES,
-                                       (cur_ant == 2u) ? 0x08u : 0x04u, 0xffffu,
+                                       (cur_ant == 1u) ? 0x04u : 0x08u, 0xffffu,
                                        &rsp, g_iq_buf, sizeof(g_iq_buf), 5000) == 0) {
                                 unroll_iq_buf(rsp.len, rsp.status);
                                 char cpath[96], *cp = cpath;
@@ -2500,7 +2569,7 @@ int c_main(int argc, char **argv)
              * between bursts and the pipe never needs a flush. Fields are shown
              * only when most of their lines had H-sync, which drops the
              * fields smeared by the stock link search's hot gain steps. */
-            u32 amask = (cur_ant == 2u) ? 0x08u : 0x04u;
+            u32 amask = (cur_ant == 1u) ? 0x04u : 0x08u;
             static u32 fms_bursts, fms_fail, fms_qfull;
             static u64 fms_t_rd, fms_t_all;
             u64 fms_t0 = now_us();
@@ -2565,7 +2634,15 @@ int c_main(int argc, char **argv)
                 sp = buf_str(sp, "fms-save: burst fields="); sp = buf_u64(sp, g_fms_fields - save_f0);
                 sp = buf_str(sp, "\n");
                 out_str(sm);
-                if (--g_fms_save <= 0) { g_fms_save = 0; sys_close((int)save_fd); save_fd = -1; }
+                if (--g_fms_save <= 0) {
+                    g_fms_save = 0; sys_close((int)save_fd); save_fd = -1;
+                    /* RF state trace of that (last) burst, for lining windows up */
+                    struct odji_rsp trs;
+                    if (ok && received == rsp.len && s2_cmd(fd, 22u, 0, 0, 0, 0, &trs, g_iq_buf, 4096u, 3000) == 0 &&
+                        trs.status == 0u)
+                        write_file_atomic(ODJI_DIR "/fms_trace.tmp", ODJI_DIR "/fms_trace.bin",
+                                          g_iq_buf, trs.len);
+                }
             }
             fms_t_all += now_us() - fms_t0;
             frames = g_fms_shown;
@@ -2611,6 +2688,10 @@ int c_main(int argc, char **argv)
                 p = buf_str(p, " shown=");      p = buf_u64(p, g_fms_shown);
                 p = buf_str(p, " fail=");       p = buf_u64(p, fms_fail);
                 p = buf_str(p, " qfull=");      p = buf_u64(p, fms_qfull);
+                if (g_wr_n) {
+                    p = buf_str(p, " wr_ms="); p = buf_u64(p, g_wr_us / g_wr_n / 1000u);
+                    p = buf_str(p, "/");       p = buf_u64(p, g_wr_write_us / g_wr_n / 1000u);
+                }
                 p = buf_str(p, " ms rd/proc/all="); p = buf_u64(p, fms_t_rd / 1000u);
                 p = buf_str(p, "/");            p = buf_u64(p, g_fms_t_proc / 1000u);
                 p = buf_str(p, "/");            p = buf_u64(p, fms_t_all / 1000u);
@@ -2626,7 +2707,7 @@ int c_main(int argc, char **argv)
                                     (u32)((now_us() - t_start) / 1000000ULL));
             }
         } else if (cur_mode == 1 && g_radio_demod && g_stream_mode) {
-            u32 amask = (cur_ant == 2u) ? 0x08u : 0x04u;
+            u32 amask = (cur_ant == 1u) ? 0x04u : 0x08u;
             u32 received = 0;
             stream_aborted = 1;
             if (start_fm_stream(fd, amask, &rsp) == 0) {
@@ -2680,7 +2761,7 @@ int c_main(int argc, char **argv)
             if (stream_aborted) sleep_ms(1000);
         } else if (cur_mode == 1 && g_radio_demod) {
             /* On-radio FM demod path: M7 does FM discriminator, sends int8 baseband */
-            u32 amask = (cur_ant == 1u) ? 0x04u : (cur_ant == 2u) ? 0x08u : 0x04u;
+            u32 amask = (cur_ant == 1u) ? 0x04u : (cur_ant == 1u) ? 0x04u : 0x08u;
             if (s2_cmd(fd, CMD_FM_DEMOD, 0x000f0000u, amask, 2u, 0u,
                        &rsp, g_iq_buf, sizeof(g_iq_buf), 3000) == 0 && rsp.len > 0) {
                 if (!g_demod_inited) {
@@ -2715,7 +2796,7 @@ int c_main(int argc, char **argv)
             /* Dual capture (0x0c) at bw=4 packs ANT2/ANT3 with DMA zero-order hold,
              * so each slot is not a clean 15.36 MSPS stream: on device it decodes
              * with alternate dark rows. Auto = ANT2 single until that is unpacked. */
-            u32 amask = (cur_ant == 2u) ? 0x08u : 0x04u;
+            u32 amask = (cur_ant == 1u) ? 0x04u : 0x08u;
             /* Wait for the clean gain phase before spending a capture (no-op
              * unless "gaingate on"). */
             gain_gate_wait(fd);
