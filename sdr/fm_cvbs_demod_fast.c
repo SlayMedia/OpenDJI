@@ -59,6 +59,9 @@ static inline fmc_vf fmc_recip(fmc_vf x)
 #endif
 #endif
 
+#ifndef FMC_FLYWHEEL_DRAW
+#define FMC_FLYWHEEL_DRAW 1000 /* free-run lines drawn after a lost H-sync (lower measured worse) */
+#endif
 #define FMC_BLOCK 512   /* samples per discriminator block (2 x 2 KB of stack) */
 
 
@@ -578,7 +581,9 @@ static __attribute__((noinline)) int ref_baseband_sample(fm_cvbs_demod_t *d, flo
     d->line_pos += 1.0f;
     if (d->since_hsync < 0x40000000) d->since_hsync++;
     if (d->line_pos >= d->nom_line_samples * 1.06f) {
-        decode_scanline(d);
+        /* Free-running lines after 2+ missed H-syncs are mostly noise (gain
+         * step / off-signal window): keep the last good row instead. */
+        if (d->missed_hsync < FMC_FLYWHEEL_DRAW) decode_scanline(d);
         d->line_len = 0;
         d->line_pos -= d->nom_line_samples;
         d->cur_line++;
@@ -683,7 +688,9 @@ static __attribute__((noinline)) int wrap_event(fm_cvbs_demod_t *d)
 {
     int field_done = 0;
     if (d->line_pos >= d->nom_line_samples * 1.06f) {
-        decode_scanline(d);
+        /* Free-running lines after 2+ missed H-syncs are mostly noise (gain
+         * step / off-signal window): keep the last good row instead. */
+        if (d->missed_hsync < FMC_FLYWHEEL_DRAW) decode_scanline(d);
         d->line_len = 0;
         d->line_pos -= d->nom_line_samples;
         d->cur_line++;
@@ -1088,9 +1095,11 @@ static const float fmc_sin8_rad[256] = {
     2.474467f, 2.524368f, 2.578521f, 2.638301f, 2.706018f, 2.786183f, 2.890445f, 3.141593f,
 };
 
-static int process_lut8(fm_cvbs_demod_t *d, const int8_t *s, uint32_t count, const float *lut)
+static int process_lut8(fm_cvbs_demod_t *d, const int8_t *s, uint32_t count, const float *lut,
+                        uint32_t *used)
 {
     int fields = 0;
+    const uint32_t count0 = count;
     const float sign = d->invert_fm ? -1.0f : 1.0f;
     float buf[FMC_BLOCK];
     while (count) {
@@ -1113,18 +1122,33 @@ static int process_lut8(fm_cvbs_demod_t *d, const int8_t *s, uint32_t count, con
         }
         s += n;
         count -= (uint32_t)n;
+        /* Field-stepped mode: return right after the block that closed a
+         * field, so the caller can grab fb before the next field's first
+         * lines overwrite its top rows (at most one 512-sample block later). */
+        if (used && fields > 0) break;
     }
+    if (used) *used = count0 - count;
     return fields;
 }
 
 int fm_cvbs_process_sin8(fm_cvbs_demod_t *d, const int8_t *s, uint32_t count)
 {
-    return process_lut8(d, s, count, fmc_sin8_rad);
+    return process_lut8(d, s, count, fmc_sin8_rad, 0);
 }
 
 int fm_cvbs_process_pa8(fm_cvbs_demod_t *d, const int8_t *s, uint32_t count)
 {
-    return process_lut8(d, s, count, fmc_pa8_rad);
+    return process_lut8(d, s, count, fmc_pa8_rad, 0);
+}
+
+int fm_cvbs_step_sin8(fm_cvbs_demod_t *d, const int8_t *s, uint32_t count, uint32_t *used)
+{
+    return process_lut8(d, s, count, fmc_sin8_rad, used);
+}
+
+int fm_cvbs_step_pa8(fm_cvbs_demod_t *d, const int8_t *s, uint32_t count, uint32_t *used)
+{
+    return process_lut8(d, s, count, fmc_pa8_rad, used);
 }
 
 void fm_cvbs_blit_640x360(const fm_cvbs_demod_t *d, uint32_t *dst_argb, int dst_stride_px)

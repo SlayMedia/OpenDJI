@@ -1301,25 +1301,13 @@ static u8 g_dec_stack[262144] __attribute__((aligned(16)));
 static void render_canvas(u32 mode, u32 freq_mhz, const char *band_lbl, u32 ch_num,
                           s32 sig_db, u32 ant_sel, u32 hsync_score, u32 seq, int use_cvbs);
 
-static void fms_decode_slot(u32 k)
+/* A field just completed in g_demod (decoder thread): gate it on detected
+ * H-syncs and hand it to the canvas writer if that is idle. */
+static void fms_field_done(int fields, u32 h_at_field)
 {
-    static u32 h_at_field;
-    u8 ctl = g_fms_slot_ctl[k];
-    if (ctl & 2u) {
-        fm_cvbs_init(&g_demod, FM_BB_RATE, 1);
-        h_at_field = g_demod.hsync_count;
-    } else if (ctl & 1u) {
-        fm_cvbs_begin_burst(&g_demod);         /* time gap since last burst */
-    }
-    u64 t0 = now_us();
-    int fields = (ctl & 4u) ? fm_cvbs_process_pa8(&g_demod, g_fms_slot[k], g_fms_slot_len[k])
-                            : fm_cvbs_process_sin8(&g_demod, g_fms_slot[k], g_fms_slot_len[k]);
-    g_fms_t_proc += now_us() - t0;
-    if (fields <= 0) return;
     u32 lines = g_demod.hsync_count - h_at_field;
-    h_at_field = g_demod.hsync_count;
     g_fms_fields += (u32)fields;
-    /* NTSC field = 262 lines; one chunk may close two. */
+    /* NTSC field = 262 lines; one step may close two (rare). */
     if (lines < FMS_MIN_LINES * (u32)fields) return;
     g_fms_good++;
     u32 hs = lines / (u32)fields;
@@ -1344,6 +1332,32 @@ static void fms_decode_slot(u32 k)
         render_canvas(1u, g_fms_hud.freq, g_fms_hud.band, g_fms_hud.ch, g_fms_hud.db,
                       g_fms_hud.ant, hs > 100u ? 100u : hs, ++g_fms_seq, 1);
     }
+}
+
+static void fms_decode_slot(u32 k)
+{
+    static u32 h_at_field;
+    u8 ctl = g_fms_slot_ctl[k];
+    if (ctl & 2u) {
+        fm_cvbs_init(&g_demod, FM_BB_RATE, 1);
+        h_at_field = g_demod.hsync_count;
+    } else if (ctl & 1u) {
+        fm_cvbs_begin_burst(&g_demod);         /* time gap since last burst */
+    }
+    u64 t0 = now_us();
+    const s8 *src = g_fms_slot[k];
+    u32 left = g_fms_slot_len[k];
+    while (left) {
+        u32 used = 0;
+        int fields = (ctl & 4u) ? fm_cvbs_step_pa8(&g_demod, src, left, &used)
+                                : fm_cvbs_step_sin8(&g_demod, src, left, &used);
+        if (used == 0u) used = left;              /* never spin */
+        src += used;
+        left -= used;
+        if (fields > 0) fms_field_done(fields, h_at_field);
+        if (fields > 0) h_at_field = g_demod.hsync_count;
+    }
+    g_fms_t_proc += now_us() - t0;
 }
 
 static void fms_decoder_main(void)

@@ -121,6 +121,10 @@ int fm_cvbs_process_bb8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count);
 int fm_cvbs_process_sin8(fm_cvbs_demod_t *d, const int8_t *s, uint32_t count);
 /* Same stream in limiter mode (CMD_FM_SIN_STREAM flags bit1, pseudo-angle). */
 int fm_cvbs_process_pa8(fm_cvbs_demod_t *d, const int8_t *s, uint32_t count);
+/* Field-stepped variants: stop right after a field completes; *used = bytes
+ * consumed. Call again with the rest. Return value as above. */
+int fm_cvbs_step_sin8(fm_cvbs_demod_t *d, const int8_t *s, uint32_t count, uint32_t *used);
+int fm_cvbs_step_pa8(fm_cvbs_demod_t *d, const int8_t *s, uint32_t count, uint32_t *used);
 
 /* Call before feeding a capture that is NOT contiguous with the previous
  * samples (burst capture). Drops the stale line phase and holds new lines
