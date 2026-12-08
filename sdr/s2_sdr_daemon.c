@@ -2116,6 +2116,38 @@ static int start_fm_stream(int fd, u32 amask, struct odji_rsp *rsp)
     return 0;
 }
 
+/* Reliable per-channel signal probe for auto-lock: tune, let the RX settle,
+ * run a short continuous-stream burst and read the hook's block energy E.
+ * The hardware CMD_SCAN_CH path mis-ranks channels (it reported an empty
+ * channel stronger than the live carrier); this measures E exactly as the
+ * video path does, so it agrees with what you actually see. Returns E (0 on
+ * error). Caller must have drained the decoder: g_fms_slot[0] is scratch. */
+static u32 probe_channel_e(int fd, u32 nf, u32 amask)
+{
+    struct odji_rsp rsp;
+    u32 tres[2] = {0};
+    if (s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000) != 0) return 0;
+    sleep_ms(25);                                   /* settle on the new carrier */
+    u32 total = 4u * FMS_CHUNK;                     /* ~32 ms of samples */
+    struct odji_req req = { ODJI_MAGIC, CMD_FM_SIN_STREAM, total, amask, g_fms_bw,
+                            g_fms_flags | (g_fms_keep ? 4u : 0u) };
+    if (bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000) != (s64)sizeof(req)) return 0;
+    if (bulk_read_exact(fd, (u8 *)&rsp, sizeof(rsp), 5000) != 0 ||
+        rsp.magic != ODJI_MAGIC || rsp.cmd != CMD_FM_SIN_STREAM ||
+        rsp.len == 0u || rsp.len > total) return 0;
+    u32 received = 0;
+    while (received < rsp.len) {
+        u32 chunk = rsp.len - received;
+        if (chunk > FMS_CHUNK) chunk = FMS_CHUNK;
+        if (bulk_read_exact(fd, (u8 *)g_fms_slot[0], chunk, 3000) != 0) return 0;
+        received += chunk;
+    }
+    u32 fst[11];
+    if (s2_cmd(fd, CMD_FM_SIN_STATS, 0, 0, 0, 0, &rsp, (u8 *)fst, sizeof(fst), 2000) != 0 ||
+        rsp.len != sizeof(fst)) return 0;
+    return fst[6];
+}
+
 /* Crash reporter: on SIGSEGV/SIGBUS/SIGILL print the faulting pc, lr, sp and
  * address to stderr (sdr-daemon.log) so a field crash can be mapped back
  * with llvm-objdump, then die with the default action. */
@@ -2459,6 +2491,46 @@ int c_main(int argc, char **argv)
                             }
                             render_canvas(cur_mode ? 1u : 2u, cur_freq, BAND_NAMES[cur_band], cur_ch,
                                           cur_dbm, cur_ant, hsync, ++frames, 0);
+                        } else if (starts_with(line, "lock")) {
+                            /* Auto-lock: probe every candidate channel with the
+                             * reliable E metric and tune to the strongest, if it
+                             * is above the noise floor. "lock all" = all 11 bands,
+                             * "lock" = common A,B,E,F,R,H. */
+                            int do_all = starts_with(line + 4, " all");
+                            fms_drain_decoder();
+                            u32 amask = (cur_ant == 1u) ? 0x04u : 0x08u;
+                            u32 best_e = 0, best_b = cur_band,
+                                best_c = cur_ch > 0 ? cur_ch - 1u : 0u;
+                            for (u32 b = 0; b < 11u; b++) {
+                                if (!do_all && b >= 5u && b != 9u) continue;
+                                for (u32 c = 0; c < 8u; c++) {
+                                    u32 nf = mhz_to_nf(BAND_FREQ[b][c]);
+                                    if (!nf) continue;
+                                    u32 e = probe_channel_e(fd, nf, amask);
+                                    if (e > best_e) { best_e = e; best_b = b; best_c = c; }
+                                }
+                            }
+                            s32 best_dbm = -120 + approx_20log10(isqrt32(best_e) + 1u);
+                            char lm[96], *lp = lm;
+                            if (best_e > 0u && best_dbm > -82) {
+                                cur_band = best_b; cur_ch = best_c + 1u;
+                                cur_freq = BAND_FREQ[best_b][best_c];
+                                u32 nf = mhz_to_nf(cur_freq);
+                                if (nf) {
+                                    u32 tres[2] = {0};
+                                    s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+                                }
+                                g_demod_inited = 0;
+                                cur_dbm = best_dbm;
+                                lp = buf_str(lp, "lock: ");
+                                lp = buf_str(lp, BAND_NAMES[best_b]); lp = buf_u64(lp, cur_ch);
+                                lp = buf_str(lp, " "); lp = buf_u64(lp, cur_freq);
+                                lp = buf_str(lp, "MHz dbm="); lp = buf_s64(lp, best_dbm);
+                                lp = buf_str(lp, "\n");
+                            } else {
+                                lp = buf_str(lp, "lock: no carrier found\n");
+                            }
+                            out_str(lm);
                         } else if (starts_with(line, "set-antenna ")) {
                             cur_ant = (u32)parse_dec(line + 12);
                         } else if (starts_with(line, "capmode ")) {
