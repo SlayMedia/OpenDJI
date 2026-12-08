@@ -66,6 +66,12 @@
  * menu-only build until this flag file exists, so enabling video can never
  * leave the goggles without a working menu. */
 #define AM_VID_ON     AM_DIR "/video-on"
+/* Menu-OPEN repush cadence. (Menu-closed presents are driven per new daemon
+ * frame; see am_worker.) The compositor used to re-read the canvas and
+ * re-present only every 33 ms (~30 Hz), so half the daemon's ~50 fields/s
+ * never reached the panel. The panel is 60 Hz-capable (digital runs 1080p60),
+ * so presenting up to ~60 Hz stays within its refresh. */
+#define AM_VID_PERIOD_MS 16
 #define AM_FLAG_ON    AM_DIR "/analog-on"
 #define AM_FLAG_TOUCH AM_DIR "/analog-touch"
 #define AM_CONF_FILE  AM_DIR "/analog.conf"
@@ -1863,7 +1869,10 @@ static uint32_t *g_canvas;
 static uint32_t *g_vid_fb;
 static volatile int g_vid_live;
 static unsigned g_vid_seq;
-static long g_last_vid_read;
+/* FPS instrumentation: count repushes (present) and new-seq reads (frame) so
+ * the shown frame rate can be checked from analog-menu.log without a panel. */
+static unsigned g_present_n, g_newframe_n;
+static long g_fps_t0;
 static am_theme_t g_theme;
 static am_settings_t g_set;
 static am_status_t g_st;
@@ -2082,48 +2091,64 @@ static void am_blit(void)
     am_blit_rect(g_canvas, g_surf, g_nsurf, g_have, &g_panel);
 }
 
-/* Read the daemon's live SDR canvas and, while it reports analog mode, scale
- * its 640x360 image 3x into the 1920x1080 frame buffer. Runs in the worker
- * thread (not the display thread) so the per-frame blit stays a plain copy.
- * Any header mismatch, a short read, or a non-analog mode clears g_vid_live,
- * which lets the stock (digital) frame pass through untouched. */
-static void am_read_video(void)
+static uint32_t g_src[AM_VID_W * AM_VID_H];  /* last canvas frame read from disk */
+
+/* Read the daemon's live SDR canvas into g_src. Returns 1 when a *new* frame
+ * (seq moved) was read, 0 otherwise. A header mismatch, short read or
+ * non-analog mode clears g_vid_live so the stock digital frame passes through.
+ * I/O only — the 3x scale is done separately so it can target the surface
+ * directly (menu closed) or the staging buffer (menu open). */
+static int am_read_video(void)
 {
-    if (!g_vid_fb) return;
+    if (!g_vid_fb) return 0;
     FILE *f = fopen(AM_CANVAS_BIN, "rb");
-    if (!f) { g_vid_live = 0; return; }
+    if (!f) { g_vid_live = 0; return 0; }
     uint32_t hdr[AM_VID_HDR / 4];
     if (fread(hdr, 4, AM_VID_HDR / 4, f) != AM_VID_HDR / 4) {
-        fclose(f); g_vid_live = 0; return;
+        fclose(f); g_vid_live = 0; return 0;
     }
     /* hdr: [0]=magic [1]=w [2]=h [3]=seq [4]=mode (1=analog) */
     if (hdr[0] != AM_VID_MAGIC || hdr[1] != AM_VID_W || hdr[2] != AM_VID_H ||
         hdr[4] != 1u) {
-        fclose(f); g_vid_live = 0; return;
+        fclose(f); g_vid_live = 0; return 0;
     }
-    if (hdr[3] == g_vid_seq && g_vid_live) { fclose(f); return; } /* no new frame */
-    static uint32_t src[AM_VID_W * AM_VID_H];
-    size_t got = fread(src, 4, (size_t)AM_VID_W * AM_VID_H, f);
+    if (hdr[3] == g_vid_seq && g_vid_live) { fclose(f); return 0; } /* no new frame */
+    size_t got = fread(g_src, 4, (size_t)AM_VID_W * AM_VID_H, f);
     fclose(f);
-    if (got != (size_t)AM_VID_W * AM_VID_H) { g_vid_live = 0; return; }
-    /* 3x nearest-neighbour scale, forcing opaque alpha so the compositor
-     * shows the full frame rather than blending it away. */
+    if (got != (size_t)AM_VID_W * AM_VID_H) { g_vid_live = 0; return 0; }
+    g_vid_seq = hdr[3];
+    g_vid_live = 1;
+    g_newframe_n++;
+    return 1;
+}
+
+/* 3x nearest-neighbour scale of g_src (640x360) into dst (1920x1080), forcing
+ * opaque alpha. Row-replicated: build each output row once, then memcpy it to
+ * the two rows below. That turns 9 stores per source pixel into 3 stores + two
+ * fast row copies — roughly a third of the memory traffic of the naive scale,
+ * which is what lets the shown rate track the daemon past 30 fps. */
+static void am_scale_3x(uint32_t *dst)
+{
     for (int sy = 0; sy < AM_VID_H; sy++) {
-        const uint32_t *srow = src + (long)sy * AM_VID_W;
-        uint32_t *d0 = g_vid_fb + (long)(sy * 3) * AM_FRAME_W;
-        uint32_t *d1 = d0 + AM_FRAME_W;
-        uint32_t *d2 = d1 + AM_FRAME_W;
+        const uint32_t *srow = g_src + (long)sy * AM_VID_W;
+        uint32_t *d0 = dst + (long)(sy * 3) * AM_FRAME_W;
         int dx = 0;
         for (int sx = 0; sx < AM_VID_W; sx++) {
             uint32_t c = srow[sx] | 0xff000000u;
             d0[dx] = c; d0[dx + 1] = c; d0[dx + 2] = c;
-            d1[dx] = c; d1[dx + 1] = c; d1[dx + 2] = c;
-            d2[dx] = c; d2[dx + 1] = c; d2[dx + 2] = c;
             dx += 3;
         }
+        memcpy(d0 + AM_FRAME_W, d0, (size_t)AM_FRAME_W * sizeof(uint32_t));
+        memcpy(d0 + 2 * AM_FRAME_W, d0, (size_t)AM_FRAME_W * sizeof(uint32_t));
     }
-    g_vid_seq = hdr[3];
-    g_vid_live = 1;
+}
+
+/* Scale the current frame straight into every live surface (menu-closed path:
+ * no staging buffer, no extra full-frame copy). */
+static void am_scale_to_surfaces(void)
+{
+    for (int i = 0; i < g_nsurf; i++)
+        am_scale_3x((uint32_t *)g_surf[i]);
 }
 
 /* Copy the pre-scaled analog frame into every live surface. Full-frame, so it
@@ -2191,9 +2216,10 @@ static void am_paint(int on, int was_on)
             g_last_render = now;
         }
         if (g_canvas) am_blit();
-        if (g_repush && now - g_last_repush >= 33) {
+        if (g_repush && now - g_last_repush >= AM_VID_PERIOD_MS) {
             g_repush();
             g_last_repush = now;
+            g_present_n++;
         }
     } else if (!on && was_on) {
         if (g_panel_valid) {
@@ -2224,14 +2250,21 @@ static void *am_worker(void *arg)
          * worker thread so the display-thread push path stays untouched. The
          * daemon drives the video; the menu is just an overlay on top. */
         int vid_enabled = access(AM_VID_ON, F_OK) == 0;
-        if (vid_enabled && ms - g_last_vid_read >= 33) {
-            am_read_video();
-            /* Menu open: copy now, am_paint repaints the panel and repushes.
-             * Menu closed: the copy happens right before our repush below,
-             * so the shown buffer is filled immediately before presenting. */
-            if (g_vid_live && g_nsurf > 0 && access(AM_FLAG_ON, F_OK) == 0)
+        int vid_newframe = 0;
+        /* Read every iteration: am_read_video only does the 921 KB fread + 3x
+         * scale when the daemon seq moved (otherwise it reads the 64-byte
+         * header and returns), so polling fast just means we never miss a new
+         * frame. The old 33 ms gate was the second half of the 30 Hz cap. */
+        if (vid_enabled) {
+            vid_newframe = am_read_video();
+            /* Menu open: stage the new frame into g_vid_fb so am_paint can draw
+             * the panel over it, then copy to the surfaces. Only on a new frame
+             * — a full-frame pass every 4 ms iteration would peg bandwidth.
+             * Menu closed: the scale goes straight into the surface below. */
+            if (vid_newframe && g_nsurf > 0 && access(AM_FLAG_ON, F_OK) == 0) {
+                am_scale_3x(g_vid_fb);
                 am_blit_video();
-            g_last_vid_read = ms;
+            }
         } else if (!vid_enabled) {
             g_vid_live = 0;
         }
@@ -2297,10 +2330,37 @@ static void *am_worker(void *arg)
         /* When the menu is closed but analog video is live, am_paint does not
          * repush, so drive the display ourselves at ~30 Hz. The pre-push
          * callback blits the latest frame right before each re-present. */
-        if (!on && g_vid_live && g_repush && ms - g_last_repush >= 33) {
-            if (g_nsurf > 0) am_blit_video();
-            g_repush();
-            g_last_repush = ms;
+        if (!on && g_vid_live && g_repush) {
+            /* Present as soon as the daemon produces a new frame (seq moved),
+             * so the shown rate tracks the daemon's ~50/s instead of a fixed
+             * clock. A 100 ms heartbeat re-present keeps the panel refreshed if
+             * the daemon briefly stalls. No duplicate full-frame blits. */
+            if (vid_newframe) {
+                if (g_nsurf > 0) am_scale_to_surfaces();  /* scale straight in */
+                g_repush();
+                g_last_repush = ms;
+                g_present_n++;
+            } else if (ms - g_last_repush >= 100) {
+                g_repush();                               /* heartbeat re-present */
+                g_last_repush = ms;
+            }
+        }
+
+        /* Report shown frame rate every ~2 s while video is live: present =
+         * repushes to the panel, frame = distinct daemon seqs read. */
+        if (g_vid_live) {
+            if (g_fps_t0 == 0) g_fps_t0 = ms;
+            else if (ms - g_fps_t0 >= 2000) {
+                long dt = ms - g_fps_t0;
+                am_log("fps: present=%lu frame=%lu over %ldms",
+                       (unsigned long)(g_present_n * 1000u / (unsigned)dt),
+                       (unsigned long)(g_newframe_n * 1000u / (unsigned)dt), dt);
+                g_present_n = 0;
+                g_newframe_n = 0;
+                g_fps_t0 = ms;
+            }
+        } else {
+            g_fps_t0 = 0;
         }
 
         if (on) {
@@ -2413,7 +2473,10 @@ static void *am_worker(void *arg)
          * reloading the theme and pegging the CPU. Set it once per frame so the
          * activation block runs only on the false->true transition. */
         was_on = on;
-        struct timespec ts = {0, 10 * 1000 * 1000};
+        /* 4 ms: fast enough to catch every ~20 ms daemon frame with low
+         * latency. Iterations with no new frame only do a few syscalls, so the
+         * spin is cheap; the heavy scale/blit is bounded to one per new frame. */
+        struct timespec ts = {0, 4 * 1000 * 1000};
         nanosleep(&ts, NULL);
     }
     return NULL;
