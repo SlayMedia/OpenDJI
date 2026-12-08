@@ -60,7 +60,7 @@ static void preview(int argc, char **argv)
     st.temp_c = 41;
     st.frames = 12345;
     st.uptime_s = 3600;
-    snprintf(st.die, sizeof st.die, "1020");
+    snprintf(st.die, sizeof st.die, "Sparrow2-USB3-5G");  /* as s2_sdr_daemon writes it */
     snprintf(st.air_model, sizeof st.air_model, "P1 AIR");
     snprintf(st.air_sw, sizeof st.air_sw, "01.00.0800");
     snprintf(st.scan_mask, sizeof st.scan_mask, "000000ff0f000000000000");
@@ -69,7 +69,8 @@ static void preview(int argc, char **argv)
     ui.tab[ui.blade] = am_clampi(tab, 0, am_tab_count(ui.blade) - 1);
     ui.row[ui.blade] = 0;
     if (page == 1) ui.channel_panel = 1;
-    if (page == 2) ui.stats = 1;
+    /* Stats opens from ANALOG > SIGNAL or GOGGLE > SYSTEM (tab 2), as on-device. */
+    if (page == 2) { ui.stats = 1; if (ui.blade < 2) ui.tab[ui.blade] = 2; }
     if (page == 3) {
         ui.pending = 1;
         ui.editing = 1;
@@ -416,7 +417,7 @@ int main(int argc, char **argv)
           am_scan_found(&st, 0, 0) == 0, "scan mask decode");
     char bv[64];
     am_row_value(R_BACKEND, &s, &st, bv, sizeof bv);
-    CHECK(strstr(bv, "DIE") != NULL, "backend readiness value");
+    CHECK(strstr(bv, "RADIO") != NULL, "backend readiness value");
     CHECK(am_row_desc(R_AIR_BITRATE).kind == 2 &&
           am_row_desc(R_AIR_MCS).kind == 2, "air rows read-only");
     init_ui(&ui);
@@ -684,6 +685,25 @@ int main(int argc, char **argv)
         am_image_free(&img);
         remove(ppm);
     }
+
+    /* Every tab's row list is -1 terminated inside its own array (the
+     * PICTURE tab once filled [10] exactly and the count ran into SIGNAL). */
+    {
+        const int expect[3][4] = { {4, 5, 5, 0}, {8, 10, 6, 3}, {4, 4, 3, 0} };
+        for (int b = 0; b < 3; b++)
+            for (int tb = 0; tb < am_tab_count(b); tb++) {
+                int n = -1;
+                const int *r = am_tab_rows(b, tb, &n);
+                char msg[48];
+                snprintf(msg, sizeof msg, "tab rows blade %d tab %d", b, tb);
+                CHECK(r && n == expect[b][tb], msg);
+            }
+    }
+
+    /* Long status/help text is scaled down to fit, never below 1. */
+    CHECK(am_fit_scale("ABC", 2, 1000) == 2, "fit keeps scale");
+    CHECK(am_fit_scale("ABCDEFGHIJ", 4, 130) == 2, "fit shrinks");
+    CHECK(am_fit_scale("ABCDEFGHIJ", 4, 10) == 1, "fit floor 1");
 
     if (fails) {
         printf("%d FAILURE(S)\n", fails);

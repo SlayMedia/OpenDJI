@@ -431,7 +431,12 @@ int c_main(int argc, char **argv)
         struct odji_rsp rsp;
         u32 buf[512];
         if (send_cmd_hdr(fd, CMD_R32, addr, cnt, 0, 0, &rsp, 3000) != 0 ||
+            rsp.len > sizeof buf ||
             bulk_read_exact(fd, (u8 *)buf, rsp.len, 3000) != 0) { rc = 1; goto out; }
+        if (rsp.status == 0xe0000002u) {
+            err_str("ERROR: r32 address outside allowed register windows\n");
+            rc = 1; goto out;
+        }
         for (u32 i = 0; i < rsp.len / 4u; i += 4u) {
             out_str("0x"); out_hex32(addr + i * 4u); out_str(":");
             for (u32 j = 0; j < 4u && (i + j) < rsp.len / 4u; j++) {
@@ -455,6 +460,7 @@ int c_main(int argc, char **argv)
         u64 t0 = now_us();
         struct odji_rsp rsp;
         if (send_cmd_hdr(fd, CMD_READ_MEM, addr, len, 0, 0, &rsp, 5000) != 0 ||
+            rsp.len > sizeof(g_xfer_buf) ||
             bulk_read_exact(fd, g_xfer_buf, rsp.len, 10000) != 0) { rc = 1; goto out; }
         u64 dt = now_us() - t0;
         if (write_file_all(argv[4], g_xfer_buf, rsp.len) != 0) { rc = 1; goto out; }
@@ -469,6 +475,7 @@ int c_main(int argc, char **argv)
         u64 t0 = now_us();
         struct odji_rsp rsp;
         if (send_cmd_hdr(fd, CMD_IQ_CAPTURE, cfg, len, ant, sfc, &rsp, 5000) != 0 ||
+            rsp.len > sizeof(g_xfer_buf) ||
             bulk_read_exact(fd, g_xfer_buf, rsp.len, 10000) != 0) { rc = 1; goto out; }
         u64 dt = now_us() - t0;
         if (write_file_all(argv[2], g_xfer_buf, rsp.len) != 0) { rc = 1; goto out; }
@@ -488,8 +495,9 @@ int c_main(int argc, char **argv)
         u32 mux0 = (argc >= 5) ? parse_hex(argv[4]) : 0x00000cffu;
         u32 mux1 = (argc >= 6) ? parse_hex(argv[5]) : 0x03f30c00u;
         struct odji_rsp rsp;
-        u32 res[8];
+        u32 res[8] = {0};
         if (send_cmd_hdr(fd, CMD_IQ_ARM_ONLY, cfg, len, mux0, mux1, &rsp, 5000) != 0 ||
+            rsp.len > sizeof(res) ||
             bulk_read_exact(fd, (u8 *)res, rsp.len, 3000) != 0) { rc = 1; goto out; }
         out_str("IQ_ARM st=0x"); out_hex32(res[0]);
         out_str(" len=0x"); out_hex32(res[1]);
@@ -745,6 +753,12 @@ int c_main(int argc, char **argv)
         u64 t0 = now_us();
         struct odji_rsp rsp;
         if (send_cmd_hdr(fd, CMD_BENCH_TX, total, src, 0, 0, &rsp, 5000) != 0) { rc = 1; goto out; }
+        if (rsp.status == 0xe0000002u && rsp.len == 4u) {
+            u32 err = 0;
+            bulk_read_exact(fd, (u8 *)&err, 4, 3000);
+            err_str("ERROR: bench src outside I/Q buffer 0x731d8000..+0x1e8000\n");
+            rc = 1; goto out;
+        }
         u32 got = 0;
         while (got < rsp.len) {
             u32 rem = rsp.len - got;

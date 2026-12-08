@@ -2,11 +2,27 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# Windows (Git Bash): pick up the winget-installed toolchains if they are not
+# already on PATH. No-op on Linux/macOS.
+for d in "/c/Program Files (x86)/Arm GNU Toolchain arm-none-eabi"/*/bin \
+         "/c/Program Files/Arm GNU Toolchain arm-none-eabi"/*/bin \
+         "/c/Program Files/LLVM/bin" \
+         "$HOME"/AppData/Local/Microsoft/WinGet/Packages/BrechtSanders.WinLibs.*/mingw64/bin; do
+    [ -d "$d" ] && case ":$PATH:" in *":$d:"*) ;; *) PATH="$PATH:$d" ;; esac
+done
+export PATH
+
 CFLAGS="-mcpu=cortex-m7 -mthumb -Os -ffreestanding -fno-builtin -nostdlib -Wall -Wextra"
 
 arm-none-eabi-gcc $CFLAGS -T s2_sdr.ld s2_sdr_agent.c -o s2_sdr_agent.elf
 arm-none-eabi-objcopy -O binary s2_sdr_agent.elf s2_sdr_agent.bin
 echo "Built s2_sdr_agent.bin ($(stat -c%s s2_sdr_agent.bin) bytes)"
+# s2_live_bringup.py copies exactly 0x1000 bytes into ITCM (mc ... 0x1000):
+# a larger agent would be truncated and crash after `chain 0x10000`.
+if [ "$(stat -c%s s2_sdr_agent.bin)" -gt 4096 ]; then
+    echo "ERROR: s2_sdr_agent.bin exceeds the 4096-byte bring-up copy window" >&2
+    exit 1
+fi
 
 arm-none-eabi-gcc $CFLAGS -T s2_ap_hook.ld s2_ap_hook.c -o s2_ap_hook.elf
 arm-none-eabi-objcopy -O binary s2_ap_hook.elf s2_ap_hook.bin
@@ -73,6 +89,17 @@ if [ -f analog_offline.c ] && command -v gcc >/dev/null 2>&1; then
     rm -f /tmp/test_fm_cvbs_dump /tmp/odji_phase.bin /tmp/odji_phase.ppm /tmp/odji_iq16.bin /tmp/odji_iq16.ppm
 fi
 
+# Host unit test for the shared address-safety guard (write guard + read
+# allow-list in s2_addr_guard.h). Pure integer logic, no hardware needed.
+if [ -f test_addr_guard.c ] && command -v gcc >/dev/null 2>&1; then
+    gcc -O2 -Wall -Wextra test_addr_guard.c -o /tmp/test_addr_guard_build
+    /tmp/test_addr_guard_build
+    rm -f /tmp/test_addr_guard_build
+fi
+
 if [ -f die-usb/build.sh ] && command -v clang >/dev/null 2>&1; then
     sh die-usb/build.sh
 fi
+
+# Receive-only gate: refuse to finish without the TX write guard compiled in.
+bash ./verify_tx_guard.sh

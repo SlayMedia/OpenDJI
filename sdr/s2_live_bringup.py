@@ -122,8 +122,8 @@ def main() -> int:
             ("L1C_DUMP_CFG_3 (0x712078c0)", "712078c0"),
             ("CRG_DSP_PLL (0x40004020)", "40004020"),
             ("RFC_GLOBAL_0 (0x5200c000)", "5200c000"),
-            ("RXDFE_GLB_0 (0x52080000)", "52080000"),
-            ("RXDFE_CH0_50 (0x52081050)", "52081050"),
+            ("DFE_GLB_0 (0x52080000, TXDFE window: read-only)", "52080000"),
+            ("DFE_CH0_50 (0x52081050, TXDFE window: read-only)", "52081050"),
             ("RF_AFE_A010 (0x5211a010)", "5211a010"),
         ]
         dfe_base = None

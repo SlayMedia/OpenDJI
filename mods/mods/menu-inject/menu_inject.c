@@ -13,7 +13,7 @@
  * the UI. It patches only the *object* vtable and gives the data source its
  * own vtable copy; the shared class descriptors are never touched.
  *
- * Safety: build-gated to fw 0900 (incremental 29024), no /system writes, no
+ * Safety: build-gated to known firmware (see FW_TABLE), no /system writes, no
  * frame suppression, no input hooks. The action only writes a small command
  * file under /data/local/tmp/odji/.
  *
@@ -214,7 +214,27 @@ static void write_cmd(const char *line)
 
 /* ---- build gate -------------------------------------------------------- */
 
-static int supported_build(void)
+struct fw_offsets {
+    const char *incremental;
+    unsigned long got_main;
+    unsigned long got_more;
+};
+
+static const struct fw_offsets FW_TABLE[] = {
+    /* N3 fw 0900 (Goggles N3) */
+    { "29024", 0x6316bf0UL, 0x6319460UL },
+    /* G3 fw 1400 build 32055 — offsets TBD: run probe mode on device */
+    /* { "32055", 0xTBDUL, 0xTBDUL }, */
+    /* G3 fw 1600 — offsets TBD */
+    { 0, 0, 0 }
+};
+
+static const struct fw_offsets *g_fw;
+static int g_probe_mode;
+
+#define PROBE_FLAG  STATE_DIR "/menu-inject-probe"
+
+static const struct fw_offsets *detect_build(void)
 {
     char buf[8192];
     int fd = (int)sys_openat(AT_FDCWD, "/system/build.prop", O_RDONLY, 0);
@@ -223,7 +243,17 @@ static int supported_build(void)
     sys_close(fd);
     if (n <= 0) return 0;
     buf[n] = 0;
-    return s_contains(buf, "ro.build.version.incremental=29024");
+
+    for (int i = 0; FW_TABLE[i].incremental; i++) {
+        char key[80] = "ro.build.version.incremental=";
+        int j = 29;
+        const char *inc = FW_TABLE[i].incremental;
+        while (*inc && j < 78) key[j++] = *inc++;
+        key[j] = 0;
+        if (s_contains(buf, key))
+            return &FW_TABLE[i];
+    }
+    return 0;
 }
 
 /* ---- resolver / EW symbols -------------------------------------------- */
@@ -267,8 +297,7 @@ static int g_action_id;
 #define DS_SIZE        11
 #define DS_AT          12
 #define DS_OFFSET      (73 * 8)
-#define GOT_MAIN       0x6316bf0UL
-#define GOT_MORE       0x6319460UL
+/* GOT offsets come from g_fw (set by detect_build at init) */
 
 /* ---- vtable helpers ---------------------------------------------------- */
 
@@ -431,14 +460,33 @@ static int patch_menu(void *vmt, const char *name, int *patched)
 
 static void refresh_vmts(void)
 {
-    if (!g_ew_base) return;
-    void *m = *(void **)((char *)g_ew_base + GOT_MAIN);
-    void *o = *(void **)((char *)g_ew_base + GOT_MORE);
+    if (!g_ew_base || !g_fw) return;
+    void *m = *(void **)((char *)g_ew_base + g_fw->got_main);
+    void *o = *(void **)((char *)g_ew_base + g_fw->got_more);
     if (m) g_main_vmt = m;
     if (o) g_more_vmt = o;
 }
 
 static int resolve_ew(void);
+
+static void probe_dump(void)
+{
+    if (!g_ew_base) return;
+    log_line("=== PROBE MODE ===");
+    log_kv("ew_base=", (unsigned long)g_ew_base);
+    void *reload = g_resolve ? g_resolve((void *)0, "MxBindableAbstractMenu_Reload") : 0;
+    void *dismiss = g_resolve ? g_resolve((void *)0, "MxBindableAbstractMenu_Dismiss") : 0;
+    if (reload) log_kv("reload_addr=", (unsigned long)reload);
+    if (dismiss) log_kv("dismiss_addr=", (unsigned long)dismiss);
+    log_line("Scan first 256 GOT-sized slots for vtable pointers:");
+    for (unsigned long off = 0x6000000UL; off < 0x6800000UL; off += 0x100000UL) {
+        void *candidate = *(void **)((char *)g_ew_base + off);
+        if (candidate && reload && candidate == reload) {
+            log_kv("HIT reload at got_off=", off);
+        }
+    }
+    log_line("=== END PROBE — copy ew_base + offsets to FW_TABLE ===");
+}
 
 static void *late_thread(void *arg)
 {
@@ -447,6 +495,10 @@ static void *late_thread(void *arg)
         sys_sleep_ms(250);
         if (!g_new_str || !g_set_noi || !g_ew_base) {
             if (!resolve_ew()) continue;
+        }
+        if (g_probe_mode) {
+            probe_dump();
+            return 0;
         }
         refresh_vmts();
         if (g_main_vmt && ((void **)g_main_vmt)[SLOT_RELOAD]) {
@@ -492,9 +544,16 @@ static void common_init(void)
         log_line("disabled (no menu-inject-on flag)");
         return;
     }
-    if (!supported_build()) {
-        log_line("unsupported build (need 0900/29024)");
+    g_probe_mode = file_exists(PROBE_FLAG);
+    g_fw = detect_build();
+    if (!g_fw && !g_probe_mode) {
+        log_line("unsupported build — touch menu-inject-probe to run probe mode");
         return;
+    }
+    if (g_fw) {
+        log_kv("fw incremental matched, got_main=", g_fw->got_main);
+    } else {
+        log_line("probe mode: will dump EW addresses for offset extraction");
     }
     if (!g_resolve) {
         log_line("no resolver");

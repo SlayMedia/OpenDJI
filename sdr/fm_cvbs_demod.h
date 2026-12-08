@@ -75,6 +75,7 @@ typedef struct {
 
     /* Output framebuffer (ARGB8888, 640 x active_h) */
     uint32_t fb[CVBS_OUT_W * CVBS_OUT_H_MAX];
+    uint8_t  line_ok[CVBS_OUT_H_MAX]; /* 1 = scanline decoded this field, 0 = missing */
     int      out_h;            /* 240 for NTSC, 288 for PAL */
 
     /* Telemetry / lock diagnostics */

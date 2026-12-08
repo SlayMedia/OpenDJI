@@ -16,6 +16,7 @@
  *   odji:iq <base> <dst> <len> <cfg>    -> trigger RXDFE I/Q DMA, wait, return status
  */
 #include <stdint.h>
+#include "s2_addr_guard.h"
 
 /* Verified LK Thumb function addresses on N3 fw 01.00.0900 (lk_bllk.bin @ 0x61100000) */
 typedef int  (*lk_printf_fn)(const char *fmt, ...);
@@ -107,6 +108,12 @@ static void odji_handler(const char *arg, void *data, unsigned sz) {
             fastboot_fail("bad args");
             return;
         }
+        /* Receive-only: never write the TXDFE / CP-TX registers
+         * (s2_addr_guard.h, same guard as s2_ap_hook.c's CMD_W32). */
+        if (s2_is_write_forbidden(addr)) {
+            fastboot_fail("tx write forbidden");
+            return;
+        }
         *(volatile uint32_t *)addr = val;
         __asm__ volatile("dsb sy\nisb sy" ::: "memory");
         fastboot_okay("");
@@ -168,6 +175,16 @@ static void odji_handler(const char *arg, void *data, unsigned sz) {
         if (parse_hex(&p, &base) != 0 || parse_hex(&p, &dst) != 0 ||
             parse_hex(&p, &len) != 0 || parse_hex(&p, &cfg) != 0) {
             fastboot_fail("bad iq args");
+            return;
+        }
+        /* The iq block writes at base+{0x24,0x28,0x2c,0x30,0x5c}; reject if
+         * ANY of those offsets would hit the forbidden TX register window. */
+        if (s2_is_write_forbidden(base + 0x24u) ||
+            s2_is_write_forbidden(base + 0x28u) ||
+            s2_is_write_forbidden(base + 0x2cu) ||
+            s2_is_write_forbidden(base + 0x30u) ||
+            s2_is_write_forbidden(base + 0x5cu)) {
+            fastboot_fail("tx write forbidden");
             return;
         }
         volatile uint32_t *reg = (volatile uint32_t *)base;

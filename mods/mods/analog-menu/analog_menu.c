@@ -366,6 +366,14 @@ static const am_glyph_t AM_GLYPHS[] = {
     {'<', {0x02,0x04,0x08,0x10,0x08,0x04,0x02}},
     {'+', {0x00,0x04,0x04,0x1F,0x04,0x04,0x00}},
     {'*', {0x00,0x0A,0x04,0x1F,0x04,0x0A,0x00}},
+    {'(', {0x02,0x04,0x08,0x08,0x08,0x04,0x02}},
+    {')', {0x08,0x04,0x02,0x02,0x02,0x04,0x08}},
+    {',', {0x00,0x00,0x00,0x00,0x0C,0x04,0x08}},
+    {'^', {0x04,0x0A,0x11,0x00,0x00,0x00,0x00}},
+    {'%', {0x18,0x19,0x02,0x04,0x08,0x13,0x03}},
+    {'!', {0x04,0x04,0x04,0x04,0x04,0x00,0x04}},
+    {'?', {0x0E,0x11,0x01,0x02,0x04,0x00,0x04}},
+    {'\'', {0x04,0x04,0x08,0x00,0x00,0x00,0x00}},
     {' ', {0x00,0x00,0x00,0x00,0x00,0x00,0x00}},
 };
 
@@ -443,6 +451,15 @@ static void am_text(uint32_t *fb, int stride, int x, int y, const char *s,
 static int am_text_w(const char *s, int scale)
 {
     return (int)strlen(s) * 6 * scale;
+}
+
+/* Largest scale <= want at which s fits in maxw pixels (never below 1), so
+ * long status/help text stays inside the panel on any theme. */
+static int am_fit_scale(const char *s, int want, int maxw)
+{
+    int sc = want;
+    while (sc > 1 && am_text_w(s, sc) > maxw) sc--;
+    return sc;
 }
 
 /* ------------------------------------------------------------ images ---- */
@@ -934,7 +951,7 @@ static am_rowdesc_t am_row_desc(int id)
     case R_DVR_GALLERY: return (am_rowdesc_t){"GALLERY", "Open the recording gallery (backend).", 1};
     case R_STARTUP: return (am_rowdesc_t){"START-UP", "Start in digital always, or remember the last mode.", 0};
     case R_ABOUT: return (am_rowdesc_t){"ABOUT", "ODJI Analog menu, MIT. UX inspired by fpvOS/AnalogAscention (GPL, ideas only).", 2};
-    case R_BACKEND: return (am_rowdesc_t){"BACKEND", "Status of the SDR backend (die, link, signal).", 2};
+    case R_BACKEND: return (am_rowdesc_t){"BACKEND", "Status of the SDR backend (radio, link, signal).", 2};
     case R_MODS: return (am_rowdesc_t){"MODS", "Show the loaded mods and versions.", 1};
     case R_STATS: return (am_rowdesc_t){"STATS", "Open the live stats page.", 1};
     case R_DIAG: return (am_rowdesc_t){"DIAGNOSTIC CAPTURE", "Save 1 s of raw SDR data + state for a bug report.", 1};
@@ -987,11 +1004,13 @@ static const int AM_TAB_GOGGLE[][9] = {
 };
 static const char *const AM_TAB_GOGGLE_NAMES[] = {"DISPLAY", "DVR", "SYSTEM"};
 
-static const int AM_TAB_ANALOG[][10] = {
+/* Each tab list must end in -1: size the inner array for the longest tab
+ * plus its terminator (PICTURE has 10 rows, so 11). */
+static const int AM_TAB_ANALOG[][11] = {
     {R_MODE, R_BAND, R_CHANNEL, R_FREQ, R_FINE, R_SEARCH, R_SEARCH_BANDS,
      R_STANDARD, -1},
     {R_BRIGHT, R_CONTRAST, R_SAT, R_ASPECT, R_MIRROR, R_FLIP, R_PRESET_SLOT,
-     R_PRESET_SAVE, R_PRESET_LOAD, R_RESET},
+     R_PRESET_SAVE, R_PRESET_LOAD, R_RESET, -1},
     {R_ANTENNA, R_ROUTE, R_GAIN, R_BANNER, R_SIGNAL_READOUT, R_WITHOUT,
      R_SIGNAL_DETAILS, -1},
     {R_BACK_DIGITAL, R_STARTUP, R_DIAG, -1},
@@ -1131,7 +1150,7 @@ static int am_row_value(int id, const am_settings_t *s, const am_status_t *st,
     case R_BACKEND: {
         int sok = access(AM_STATUS, R_OK) == 0;
         int cok = access(AM_CMD_FILE, W_OK) == 0;
-        snprintf(buf, n, "%s  DIE %s",
+        snprintf(buf, n, "%s  RADIO %s",
                  sok ? (cok ? "READY" : "NO CMD") : "NO STATUS", st->die);
         return 2;
     }
@@ -1235,21 +1254,26 @@ static void am_draw_signal_strip(uint32_t *fb, int stride, const am_theme_t *t,
     char buf[96];
     am_rect(fb, stride, x, y, w, 1, t->line);
     if (!st->link) {
-        snprintf(buf, sizeof buf, "NO LINK   DIE %s   TEMP %d C",
+        snprintf(buf, sizeof buf, "NO LINK   RADIO %s   TEMP %d C",
                  st->die, st->temp_c);
-        am_text(fb, stride, x + 4, y + 8, buf, 1, t->quiet);
+        int sc = am_fit_scale(buf, t->font_scale, w - 8);
+        am_text(fb, stride, x + 4, y + 8, "NO LINK", sc, t->accent);
+        am_text(fb, stride, x + 4 + am_text_w("NO LINK   ", sc), y + 8,
+                buf + strlen("NO LINK   "), sc, t->quiet);
         return;
     }
     if (s->signal_readout == 0)
-        snprintf(buf, sizeof buf, "LINK %s   DIE %s   TEMP %d C",
+        snprintf(buf, sizeof buf, "LINK %s   RADIO %s   TEMP %d C",
                  st->link ? "UP" : "-", st->die, st->temp_c);
     else
-        snprintf(buf, sizeof buf, "LINK %s   SIGNAL %d DB   DIE %s   TEMP %d C",
+        snprintf(buf, sizeof buf, "LINK %s   SIGNAL %d DB   RADIO %s   TEMP %d C",
                  st->link ? "UP" : "-", st->signal_db, st->die, st->temp_c);
-    am_text(fb, stride, x + 4, y + 8, buf, 1, t->quiet);
+    /* leave room on the right for the REC marker and the signal bars */
+    int ssc = am_fit_scale(buf, t->font_scale, w - 70 - 14 - am_text_w("REC", 1) - 16);
+    am_text(fb, stride, x + 4, y + 8, buf, ssc, t->quiet);
     if (st->recording)
-        am_text(fb, stride, x + w - 70 - am_text_w("REC", 1) - 14, y + 8,
-                "REC", 1, t->accent);
+        am_text(fb, stride, x + w - 70 - am_text_w("REC", ssc) - 14,
+                y + 8, "REC", ssc, t->accent);
     if (s->signal_readout != 1)
         am_draw_bars(fb, stride, x + w - 70, y + 4, st->signal_db, t->accent,
                      t->line);
@@ -1275,8 +1299,8 @@ static void am_draw_channel_panel(uint32_t *fb, int stride,
     (void)h;
     int ch = 44;
     am_text(fb, stride, x + 28, y + 20, "CHANNEL GRID", sc + 1, t->text);
-    am_text(fb, stride, x + w - 300, y + 24, "OK TUNE   BACK CLOSE", 1,
-            t->quiet);
+    am_text(fb, stride, x + w - 300, y + 24, "OK TUNE   BACK CLOSE",
+            am_fit_scale("OK TUNE   BACK CLOSE", sc, 272), t->quiet);
     for (int b = 0; b < 11; b++) {
         int ry = y + 70 + b * ch;
         int sel_b = (b == ui->chan_band);
@@ -1293,7 +1317,7 @@ static void am_draw_channel_panel(uint32_t *fb, int stride,
                 am_frame_rect(fb, stride, cr.x, cr.y, cr.w, cr.h, 2,
                               t->accent);
             }
-            char v[8];
+            char v[12];
             snprintf(v, sizeof v, "%d", c + 1);
             am_text(fb, stride, cr.x + (cr.w - am_text_w(v, sc)) / 2,
                     cr.y + 10, v, sc, sel ? t->text : t->data);
@@ -1322,7 +1346,7 @@ static void am_draw_stats(uint32_t *fb, int stride, const am_theme_t *t,
     char buf[128];
     am_text(fb, stride, x + 28, ry, "LIVE STATS", sc + 1, t->text);
     ry += 50;
-    const char *labels[] = {"LINK", "SIGNAL", "DIE", "TEMP", "FRAMES",
+    const char *labels[] = {"LINK", "SIGNAL", "RADIO", "TEMP", "FRAMES",
                             "UPTIME", "MODE", "DVR"};
     for (int i = 0; i < 8; i++) {
         switch (i) {
@@ -1568,7 +1592,8 @@ static void am_draw_menu(uint32_t *fb, int stride, const am_theme_t *t,
         am_row_value(id, s, st, val, sizeof val);
         int vw = am_text_w(val, sc);
         am_text(fb, stride, x + w - 52 - vw, ry + 8, val, sc,
-                srow ? t->accent : t->data);
+                d.kind == 2 ? (srow ? t->text : t->quiet)
+                            : (srow ? t->accent : t->data));
         if (ui->pending && srow)
             am_text(fb, stride, x + w - 44, ry + 8, "*", sc, t->accent);
         if (d.kind == 0 && srow) {
@@ -1661,21 +1686,23 @@ static void am_draw(uint32_t *fb, int stride, const am_theme_t *t,
         long left = (ui->trial_deadline - now_ms) / 1000;
         snprintf(line, sizeof line, "TRIAL: KEEP WITH OK, ELSE REVERT IN %ld S",
                  left > 0 ? left : 0);
-        am_text(fb, stride, x + 32, y + h - 78, line, sc, t->accent);
+        am_text(fb, stride, x + 32, y + h - 78, line, am_fit_scale(line, sc, w - 64), t->accent);
     } else if (ui->pending && hid >= 0) {
         char oldv[64], newv[64];
         am_row_value(hid, &ui->backup, st, oldv, sizeof oldv);
         am_row_value(hid, s, st, newv, sizeof newv);
         snprintf(line, sizeof line,
                  "PENDING: %s -> %s. OK SENDS IT, BACK UNDOES", oldv, newv);
-        am_text(fb, stride, x + 32, y + h - 78, line, sc, t->accent);
+        am_text(fb, stride, x + 32, y + h - 78, line, am_fit_scale(line, sc, w - 64), t->accent);
     } else {
-        am_text(fb, stride, x + 32, y + h - 78, help, sc, t->quiet);
+        am_text(fb, stride, x + 32, y + h - 78, help, am_fit_scale(help, sc, w - 64), t->quiet);
     }
-    if (!ui->channel_panel && !ui->stats)
-        am_text(fb, stride, x + 32, y + h - 48,
-                "LEFT/RIGHT BLADE+TAB  UP/DOWN ROW  OK EDIT  BACK CLOSE", 1,
-                t->quiet);
+    if (!ui->channel_panel && !ui->stats) {
+        static const char keys[] =
+            "LEFT/RIGHT BLADE+TAB  UP/DOWN ROW  OK EDIT  BACK CLOSE";
+        am_text(fb, stride, x + 32, y + h - 48, keys,
+                am_fit_scale(keys, sc, w - 64), t->quiet);
+    }
 }
 
 /* --------------------------------------------------------------- input -- */
@@ -2867,7 +2894,7 @@ static void *am_worker(void *arg)
 {
     (void)arg;
     am_log("worker start");
-    int was_on = 0, fd0 = -1, fd3 = -1;
+    int was_on = 0, fd0 = -1, fd2 = -1, fd3 = -1;
     int fdt = -1;
     int axmin = 0, axmax = 0, aymin = 0, aymax = 0;
     int tx = 0, ty = 0, touching = 0;
@@ -2934,9 +2961,10 @@ static void *am_worker(void *arg)
 
         if (on) {
             if (fd0 < 0) fd0 = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
+            if (fd2 < 0) fd2 = open("/dev/input/event2", O_RDONLY | O_NONBLOCK);
             if (fd3 < 0) fd3 = open("/dev/input/event3", O_RDONLY | O_NONBLOCK);
-            for (int k = 0; k < 2; k++) {
-                int f = k ? fd3 : fd0;
+            for (int k = 0; k < 3; k++) {
+                int f = (k == 0) ? fd0 : (k == 1) ? fd2 : fd3;
                 if (f < 0) continue;
                 struct {
                     long sec, usec;

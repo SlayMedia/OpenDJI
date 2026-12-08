@@ -21,6 +21,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "fm_s8_ap.h"
+#include "s2_addr_guard.h"
 
 typedef int      (*omc_init_fn)(void);
 typedef void     (*ap_log_fn)(int level, const char *fmt, ...);
@@ -93,6 +94,18 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define CMD_IQ_STREAM_RAW    13u  /* a0=bytes, a1=ant_mask(4/8/0xc), a2=bw(0=keep,3=7.68M,4=15.36M), a3=tap(0/1=post,2=adc) */
 #define CMD_RESTORE_DIGITAL  14u
 #define CMD_IQ_DEMOD_S8      15u  /* a0=bytes, a1=ant_mask, a2=bw(0=keep), a3=word|tap<<8 */
+#define CMD_FM_DEMOD         16u  /* a0=cap_bytes, a1=ant_mask(4/8), a2=decim(1/2), a3=rsvd */
+#define CMD_FM_DEMOD_STREAM  17u  /* a0=total_out, a1=ant_mask(4/8), a2=bw(3/4), a3=decim(1/2) */
+#define CMD_GAIN_TABLE_HOLD  18u  /* a0=sub: 0=enable, 1=disable, 2=status */
+#define CMD_GAIN_CTL         19u  /* a0=sub: 0=probe, 1=write_byte, 2=lock, 3=unlock */
+
+/* g_link_ctx base (AP view of L1C DTCM). Gain bytes at +0x11..+0x18, +0x2f..+0x30. */
+#ifdef TARGET_G3_1400
+#define G_LINK_CTX_BASE      0x712861acu
+#else
+#define G_LINK_CTX_BASE      0x71252a18u
+#endif
+#define G_LINK_CTX_PROBE_LEN 80u  /* bytes to read on probe */
 
 #ifdef TARGET_G3_1400
 #define G3_SCAN_SLOT0_A      0x71286ab0u  /* bw0 << 16 | nf0 (stock 0x00040a00) */
@@ -102,6 +115,12 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define G3_SCAN_SLOT1_B      0x71286ac8u  /* bw1 << 16 | nf1 mirror (stock 0x00050856) */
 #define L1C_SCAN_BW          G3_SCAN_SLOT0_A
 #define L1C_RF_CUR_NF        0x71248f7cu  /* cur_bw << 16 | cur_nf */
+/* Gain table: 88 records × 56 bytes, step label at byte 3 of each record.
+ * Firmware cycles steps 0x0a (clean) → 0x2d → 0xec on a 530 ms loop. */
+#define GAIN_TABLE_ADDR      0x712161a4u
+#define GAIN_TABLE_RECS      88u
+#define GAIN_TABLE_REC_WORDS 14u           /* 0x38 bytes / 4 */
+#define GAIN_STEP_CLEAN      0x0au
 #else
 #define L1C_SCAN_BW          0x7125331cu
 #define L1C_SCAN_SLOT0       0x71253324u
@@ -138,9 +157,30 @@ struct kal_task_attr {
 };
 
 static void    *g_task_handle;
+static void    *g_agc_task_handle;
 static uint32_t g_mmio_buf[512];   /* 2 KiB scratch for safe 32-bit MMIO reads */
 static uint8_t  g_rx_buf[2048];
 static uint8_t  g_stream_buf[65536]; /* 64 KiB TX packing buffer in former LK SRAM 0x61180000 */
+
+/* AGC override state: when g_agc_locked != 0, the main loop periodically writes
+ * g_agc_gain_val to g_link_ctx gain bytes to override L1C stock AGC. */
+static volatile uint32_t g_agc_locked;
+static volatile uint8_t  g_agc_gain_val;    /* gain byte to write (0x00=max atten, 0xff=max gain) */
+static volatile uint8_t  g_agc_gain_off;    /* offset within g_link_ctx to write (default 0x11) */
+static volatile uint8_t  g_agc_gain_cnt;    /* number of consecutive bytes to write (default 1) */
+
+/* Gain table hold: continuously write the clean step byte (0x0a) into
+ * byte 3 of each gain record so the firmware's cycling has no effect.
+ * Step-byte-only: 88 byte writes per tick, not the full 4.9 KB table
+ * (full-table overwrites crashed the M7 USB link on hardware). */
+#ifdef TARGET_G3_1400
+static volatile uint32_t g_gain_hold_active;
+static volatile uint32_t g_gain_hold_ready;
+static uint32_t g_gain_hold_w0_snap;   /* word 0 of first record when step was clean */
+#endif
+
+/* FM discriminator state for on-radio demodulation */
+static int16_t g_fm_prev_i, g_fm_prev_q;
 
 static int usb_send_all(void *dev, const uint8_t *src, uint32_t len);
 
@@ -154,18 +194,18 @@ static void map_shareram_mpu_r12(void)
     __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
 }
 
-/* Receive-only address write guard (adv25 F6): forbid TXDFE and CP/TX reset/release regs */
+/* Receive-only address write guard (adv25 F6): forbid TXDFE and CP/TX
+ * reset/release regs. Shared with s2_sdr_agent.c via s2_addr_guard.h. */
 static int is_write_forbidden(uint32_t addr)
 {
-    if (addr >= 0x52080000u && addr < 0x520a0000u) return 1; /* TXDFETOP/TXDFE/TXSRP/TXBRP */
-    if (addr >= 0x50013150u && addr < 0x50013160u) return 1; /* CP/TX core release regs */
-    return 0;
+    return s2_is_write_forbidden(addr);
 }
 
 static uint32_t get_live_dump_base(void)
 {
     uint32_t base = REG32(L1C_DUMP_BASE_PTR);
-    if (base < 0x50000000u || base > 0x53000000u || (base & 0xfffu) != 0u) {
+    if (base < 0x50000000u || base > 0x53000000u || (base & 0xfffu) != 0u ||
+        s2_is_write_range_forbidden(base, 0x60u)) {   /* writes +0x20..+0x5c */
         base = IQ_DUMP_FALLBACK;
     }
     return base;
@@ -738,6 +778,319 @@ static uint32_t run_iq_capture(uint32_t cfg, uint32_t len, uint32_t ant_mask, ui
     return len;
 }
 
+/* Capture I/Q, FM-demodulate on-die, send 8-bit signed baseband over USB.
+ * Cuts USB payload to 1/8 of raw I/Q (1 byte/sample vs 8 bytes/sample),
+ * dropping transfer time from ~90 ms to ~8 ms per capture.
+ *
+ * FM discriminator: cross = I[n-1]*Q[n] - Q[n-1]*I[n], normalized by
+ * |z[n-1]|² to give amplitude-independent output ∝ sin(dφ).
+ * For |dφ| < 1.3 rad (typical FM video deviation at 15.36 MSPS),
+ * sin(dφ) ≈ dφ — good enough for the daemon's adaptive sync clamping.
+ */
+static void run_fm_demod_capture(void *dev, uint32_t cap_bytes, uint32_t ant_mask,
+                                 uint32_t decim)
+{
+    if (cap_bytes == 0u)         cap_bytes = 0x000f0000u;
+    if (cap_bytes > IQ_DUMP_MAX) cap_bytes = IQ_DUMP_MAX;
+    if (ant_mask == 0u)          ant_mask  = 0x04u;
+    if (decim == 0u || decim > 2u) decim   = 2u;
+
+    uint32_t single_mask = (ant_mask == 0x08u) ? 0x08u : 0x04u;
+    uint32_t word_off    = (single_mask == 0x08u) ? 1u : 0u;
+
+    uint32_t st = 0u;
+    run_iq_capture(0x00103100u, cap_bytes, single_mask, 0xffffu, 500u, &st);
+
+    uint32_t valid = (st > IQ_DUMP_DST && (st & 1u) == 0u)
+                   ? ((st - IQ_DUMP_DST) & ~7u) : cap_bytes;
+    if (valid > cap_bytes) valid = cap_bytes;
+    uint32_t n_samples = valid / 8u;
+    uint32_t n_out     = n_samples / decim;
+
+    struct odji_rsp hdr = { ODJI_MAGIC, CMD_FM_DEMOD, st, n_out };
+    if (usb_send_all(dev, (const uint8_t *)&hdr, sizeof(hdr)) < 0) return;
+
+    const volatile uint32_t *p = (const volatile uint32_t *)(uintptr_t)IQ_DUMP_DST;
+    int16_t pi = g_fm_prev_i, pq = g_fm_prev_q;
+    uint32_t si = 0u, sent = 0u;
+
+    while (sent < n_out) {
+        uint32_t chunk = n_out - sent;
+        if (chunk > sizeof(g_stream_buf)) chunk = sizeof(g_stream_buf);
+
+        int8_t *dst = (int8_t *)g_stream_buf;
+
+        for (uint32_t k = 0; k < chunk; k++) {
+            int32_t sum_cross = 0;
+            uint32_t sum_e = 0u;
+
+            for (uint32_t d = 0; d < decim; d++) {
+                uint32_t w = p[2u * si + word_off];
+                si++;
+                int16_t ci = (int16_t)(w & 0xffffu);
+                int16_t cq = (int16_t)(w >> 16);
+
+                sum_cross += (int32_t)pi * cq - (int32_t)pq * ci;
+                sum_e     += ((uint32_t)((int32_t)pi * pi) +
+                              (uint32_t)((int32_t)pq * pq)) >> 4;
+                pi = ci;
+                pq = cq;
+            }
+
+            uint32_t es = sum_e >> 4;
+            int32_t v;
+            if (es > 3u) {
+                v = ((sum_cross >> 8) * 100) / (int32_t)es;
+            } else {
+                v = 0;
+            }
+            if (v > 127) v = 127;
+            if (v < -128) v = -128;
+            dst[k] = (int8_t)v;
+        }
+
+        if (usb_send_all(dev, g_stream_buf, chunk) < 0) break;
+        sent += chunk;
+    }
+
+    g_fm_prev_i = pi;
+    g_fm_prev_q = pq;
+}
+
+/* Rapid-fire one-shot FM-demodulated streamer (CMD_FM_DEMOD_STREAM):
+ * Loops on-M7: one-shot I/Q capture → FM demod → USB send, eliminating
+ * the ~100 ms daemon round-trip that limited CMD_FM_DEMOD to ~6 fps.
+ *
+ * Each one-shot capture completes in ~8 ms via run_iq_capture(), well within
+ * CP firmware's 180 ms gain-cycling window.  The continuous DMA ring approach
+ * (original version) failed on hardware because CP reconfigures RXDFE dump
+ * registers every 180 ms, killing the ring.  One-shot captures are unaffected
+ * since each capture arms, fills, and freezes before CP's next step.
+ *
+ * Adaptive shift is recalibrated per capture to track CP gain changes.
+ * ~8 cycles/sample (unnormalized cross-product), same as old stream version.
+ *
+ * Daemon-side streaming receive loop works unchanged — same header format,
+ * same int8 baseband chunks.
+ */
+static void run_fm_demod_stream(void *dev, uint32_t total_out_bytes, uint32_t ant_mask,
+                                uint32_t bw_code, uint32_t decim)
+{
+    if (total_out_bytes == 0u) total_out_bytes = 0x00400000u;
+    if (ant_mask == 0u)        ant_mask        = 0x04u;
+    if (decim == 0u || decim > 4u) decim       = 2u;
+
+    uint32_t single_mask = (ant_mask == 0x08u) ? 0x08u : 0x04u;
+    uint32_t word_off    = (single_mask == 0x08u) ? 1u : 0u;
+
+    if (bw_code >= 1u && bw_code <= 6u) {
+        (void)set_bw_code(bw_code);
+    }
+
+    uint32_t t0 = XTASK_GET_TICK();
+    struct odji_rsp hdr = { ODJI_MAGIC, CMD_FM_DEMOD_STREAM, t0, total_out_bytes };
+    if (usb_send_all(dev, (const uint8_t *)&hdr, sizeof(hdr)) < 0) return;
+
+    const uint32_t cap_bytes = 0x000f0000u; /* ~8 ms of single-ant I/Q at 15.36 MSPS */
+
+    uint32_t out_sent = 0u;
+    uint32_t cap_fails = 0u;
+    int16_t pi = g_fm_prev_i, pq = g_fm_prev_q;
+
+    while (out_sent < total_out_bytes) {
+        uint32_t st = 0u;
+        run_iq_capture(0x00103100u, cap_bytes, single_mask, 0xffffu, 500u, &st);
+
+        uint32_t valid = (st > IQ_DUMP_DST && (st & 1u) == 0u)
+                       ? ((st - IQ_DUMP_DST) & ~7u) : cap_bytes;
+        if (valid > cap_bytes) valid = cap_bytes;
+        uint32_t n_samples = valid / 8u;
+        uint32_t n_out     = n_samples / decim;
+        if (n_out == 0u) {
+            if (++cap_fails > 20u) break;
+            continue;
+        }
+        cap_fails = 0u;
+
+        /* Recalibrate shift from this capture's amplitude (tracks CP gain changes) */
+        uint32_t fm_shift;
+        {
+            const volatile uint32_t *cal = (const volatile uint32_t *)(uintptr_t)IQ_DUMP_DST;
+            uint32_t e_acc = 0u;
+            uint32_t cal_n = (n_samples > 256u) ? 256u : n_samples;
+            for (uint32_t k = 0; k < cal_n; k++) {
+                uint32_t cw = cal[2u * k + word_off];
+                int16_t ci = (int16_t)(cw & 0xffffu);
+                int16_t cq = (int16_t)(cw >> 16);
+                e_acc += ((uint32_t)((int32_t)ci * ci) +
+                          (uint32_t)((int32_t)cq * cq)) >> 8;
+            }
+            uint32_t avg_e8 = e_acc >> 8;
+            if      (avg_e8 > 200000u) fm_shift = 20u;
+            else if (avg_e8 > 50000u)  fm_shift = 18u;
+            else if (avg_e8 > 10000u)  fm_shift = 16u;
+            else if (avg_e8 > 2000u)   fm_shift = 14u;
+            else if (avg_e8 > 500u)    fm_shift = 12u;
+            else if (avg_e8 > 100u)    fm_shift = 10u;
+            else                       fm_shift = 8u;
+        }
+
+        /* Prime discriminator from first sample of this capture to avoid a false
+         * phase jump across the ~5 ms gap between consecutive captures. */
+        const volatile uint32_t *p = (const volatile uint32_t *)(uintptr_t)IQ_DUMP_DST;
+        {
+            uint32_t w0 = p[word_off];
+            pi = (int16_t)(w0 & 0xffffu);
+            pq = (int16_t)(w0 >> 16);
+        }
+        uint32_t si = 1u, chunk_sent = 0u;
+        n_out = (n_samples > 1u) ? ((n_samples - 1u) / decim) : 0u;
+        if (n_out == 0u) continue;
+
+        while (chunk_sent < n_out && out_sent < total_out_bytes) {
+            uint32_t chunk = n_out - chunk_sent;
+            uint32_t remain = total_out_bytes - out_sent;
+            if (chunk > remain) chunk = remain;
+            if (chunk > sizeof(g_stream_buf)) chunk = sizeof(g_stream_buf);
+
+            int8_t *dst = (int8_t *)g_stream_buf;
+            for (uint32_t k = 0; k < chunk; k++) {
+                int32_t acc_cross = 0;
+                for (uint32_t d = 0; d < decim; d++) {
+                    uint32_t w = p[2u * si + word_off];
+                    si++;
+                    int16_t ci = (int16_t)(w & 0xffffu);
+                    int16_t cq = (int16_t)(w >> 16);
+                    acc_cross += (int32_t)pi * cq - (int32_t)pq * ci;
+                    pi = ci;
+                    pq = cq;
+                }
+                int32_t v = acc_cross >> fm_shift;
+                if (v > 127) v = 127;
+                if (v < -128) v = -128;
+                dst[k] = (int8_t)v;
+            }
+
+            if (usb_send_all(dev, g_stream_buf, chunk) < 0) goto done;
+            chunk_sent += chunk;
+            out_sent += chunk;
+        }
+    }
+
+done:
+    g_fm_prev_i = pi;
+    g_fm_prev_q = pq;
+}
+
+/* Read-modify-write a single byte within a 32-bit aligned L1C DTCM word.
+ * Used for g_link_ctx gain bytes which are at non-aligned offsets. */
+static void write_byte_at(uint32_t addr, uint8_t val)
+{
+    uint32_t aligned = addr & ~3u;
+    uint32_t shift   = (addr & 3u) * 8u;
+    uint32_t w       = REG32(aligned);
+    w = (w & ~(0xffu << shift)) | ((uint32_t)val << shift);
+    REG32(aligned) = w;
+    __asm__ volatile("dsb sy\n\t" ::: "memory");
+}
+
+static uint8_t read_byte_at(uint32_t addr)
+{
+    uint32_t aligned = addr & ~3u;
+    uint32_t shift   = (addr & 3u) * 8u;
+    return (uint8_t)((REG32(aligned) >> shift) & 0xffu);
+}
+
+/* Quick IQ amplitude measurement: capture 2ms, compute RMS for both antennas.
+ * Returns via out[0..3]: rms2, rms3, peak2, peak3 (all x100 scaled). */
+static void quick_amp_measure(uint32_t *out)
+{
+    uint32_t st = 0u;
+    uint32_t cap_len = 0x0003c000u; /* 2 ms @ 15.36 MSPS dual-ant */
+    run_iq_capture(0x00103100u, cap_len, 0x0cu, 2u, 80u, &st);
+
+    uint32_t valid = (st > IQ_DUMP_DST && (st & 1u) == 0u) ? ((st - IQ_DUMP_DST) & ~7u) : cap_len;
+    if (valid > cap_len) valid = cap_len;
+    uint32_t nsamp = valid / 8u;
+    if (nsamp > 8192u) nsamp = 8192u;
+
+    const volatile uint32_t *p = (const volatile uint32_t *)(uintptr_t)IQ_DUMP_DST;
+    int32_t si2 = 0, sq2 = 0, si3 = 0, sq3 = 0;
+    uint32_t n_dc = nsamp < 4096u ? nsamp : 4096u;
+    for (uint32_t k = 0; k < n_dc; k++) {
+        uint32_t w2 = p[2u * k], w3 = p[2u * k + 1u];
+        si2 += (int16_t)(w2 & 0xffffu); sq2 += (int16_t)(w2 >> 16);
+        si3 += (int16_t)(w3 & 0xffffu); sq3 += (int16_t)(w3 >> 16);
+    }
+    int32_t mi2 = n_dc ? si2 / (int32_t)n_dc : 0;
+    int32_t mq2 = n_dc ? sq2 / (int32_t)n_dc : 0;
+    int32_t mi3 = n_dc ? si3 / (int32_t)n_dc : 0;
+    int32_t mq3 = n_dc ? sq3 / (int32_t)n_dc : 0;
+
+    uint32_t acc2 = 0, acc3 = 0, pk2 = 0, pk3 = 0;
+    for (uint32_t k = 0; k < nsamp; k++) {
+        uint32_t w2 = p[2u * k], w3 = p[2u * k + 1u];
+        int32_t d2i = (int16_t)(w2 & 0xffffu) - mi2;
+        int32_t d2q = (int16_t)(w2 >> 16)     - mq2;
+        int32_t d3i = (int16_t)(w3 & 0xffffu) - mi3;
+        int32_t d3q = (int16_t)(w3 >> 16)     - mq3;
+        uint32_t e2 = (uint32_t)(d2i * d2i + d2q * d2q);
+        uint32_t e3 = (uint32_t)(d3i * d3i + d3q * d3q);
+        acc2 += (e2 + 8u) >> 4;
+        acc3 += (e3 + 8u) >> 4;
+        if (e2 > pk2) pk2 = e2;
+        if (e3 > pk3) pk3 = e3;
+    }
+    uint32_t m2 = nsamp ? ((acc2 / nsamp) * 10000u) : 0u;
+    uint32_t m3 = nsamp ? ((acc3 / nsamp) * 10000u) : 0u;
+    out[0] = 4u * isqrt32(m2);  /* rms2 x100 */
+    out[1] = 4u * isqrt32(m3);  /* rms3 x100 */
+    out[2] = isqrt32(pk2);      /* peak2 */
+    out[3] = isqrt32(pk3);      /* peak3 */
+}
+
+/* Background AGC enforcement task: continuously overwrites gain state
+ * to outpace the L1C's 1 kHz updates. Two modes:
+ *   1) gain_hold: stamp clean step byte (0x0a) into byte 3 of all 88 gain
+ *      records.  88 read-modify-write ops + 1 DSB per tick — light enough
+ *      that USB survives (the full-table 1232-word version crashed it).
+ *   2) agc_locked: overwrite g_link_ctx gain bytes (legacy fallback) */
+static void odji_agc_task(void *arg)
+{
+    (void)arg;
+    VTASK_DELAY(2000);
+    for (;;) {
+        int active = 0;
+#ifdef TARGET_G3_1400
+        if (g_gain_hold_active) {
+            if (!g_gain_hold_ready) {
+                uint32_t w0 = REG32(GAIN_TABLE_ADDR);
+                if (((w0 >> 24) & 0xffu) == GAIN_STEP_CLEAN) {
+                    g_gain_hold_w0_snap = w0;
+                    g_gain_hold_ready = 1u;
+                }
+            } else {
+                for (uint32_t i = 0; i < GAIN_TABLE_RECS; i++) {
+                    uint32_t a = GAIN_TABLE_ADDR + i * (GAIN_TABLE_REC_WORDS * 4u);
+                    uint32_t w = REG32(a);
+                    REG32(a) = (w & 0x00ffffffu) | ((uint32_t)GAIN_STEP_CLEAN << 24);
+                }
+                __asm__ volatile("dsb sy\n\t" ::: "memory");
+            }
+            active = 1;
+        }
+#endif
+        if (g_agc_locked &&
+            !s2_is_write_range_forbidden(G_LINK_CTX_BASE + g_agc_gain_off,
+                                         (uint32_t)g_agc_gain_cnt)) {
+            for (uint8_t i = 0; i < g_agc_gain_cnt && i < 16u; i++)
+                write_byte_at(G_LINK_CTX_BASE + g_agc_gain_off + i, g_agc_gain_val);
+            active = 1;
+        }
+        VTASK_DELAY(active ? 2u : 10u);
+    }
+}
+
 static void odji_sdr_task(void *arg)
 {
     (void)arg;
@@ -798,6 +1151,13 @@ static void odji_sdr_task(void *arg)
             uint32_t count = req->a1;
             if (count == 0u) count = 1u;
             if (count > 512u) count = 512u;
+            /* Known register/memory windows only (s2_addr_guard.h): a stray
+             * address would otherwise bus-fault the M7 mid-session. */
+            if (!s2_is_reg_read_allowed(addr, count * 4u)) {
+                uint32_t err = 0xe0000002u;
+                send_rsp(opened, CMD_R32, 0xe0000002u, &err, 4u);
+                break;
+            }
             for (uint32_t i = 0; i < count; i++) {
                 g_mmio_buf[i] = REG32(addr + i * 4u);
             }
@@ -820,6 +1180,13 @@ static void odji_sdr_task(void *arg)
             uint32_t addr = req->a0;
             uint32_t len  = req->a1;
             if (len > IQ_DUMP_MAX) len = IQ_DUMP_MAX;
+            /* Confine reads to the mapped SDR windows (s2_addr_guard.h) so this
+             * command cannot dump arbitrary M7-addressable memory. */
+            if (!s2_is_read_allowed(addr, len)) {
+                uint32_t err = 0xe0000002u;
+                send_rsp(opened, CMD_READ_MEM, 0xe0000002u, &err, 4u);
+                break;
+            }
             send_rsp(opened, CMD_READ_MEM, 0u, (const void *)(uintptr_t)addr, len);
             break;
         }
@@ -833,6 +1200,15 @@ static void odji_sdr_task(void *arg)
             /* Stream a0 total bytes in <=1 MiB chunks strictly inside IQ_DUMP_DST..+IQ_DUMP_MAX (adv25 F4) */
             uint32_t total = req->a0 ? req->a0 : 0x00400000u;
             uint32_t src   = req->a1 ? req->a1 : IQ_DUMP_DST;
+            /* Every chunk re-sends [src, src+blk); confine that span to the
+             * I/Q DMA buffer so a bad host src cannot bus-fault the M7 or
+             * stream arbitrary memory. */
+            uint32_t span  = total > 0x00100000u ? 0x00100000u : total;
+            if (!s2_range_in(src, span, IQ_DUMP_DST, IQ_DUMP_DST + IQ_DUMP_MAX)) {
+                uint32_t err = 0xe0000002u;
+                send_rsp(opened, CMD_BENCH_TX, err, &err, 4u);
+                break;
+            }
             uint32_t t0 = XTASK_GET_TICK();
             struct odji_rsp hdr = { ODJI_MAGIC, CMD_BENCH_TX, t0, total };
             usb_send_all(opened, (const uint8_t *)&hdr, sizeof(hdr));
@@ -979,6 +1355,129 @@ static void odji_sdr_task(void *arg)
             run_iq_demod_s8(opened, req->a0, req->a1, req->a2, req->a3);
             break;
         }
+        case CMD_GAIN_CTL: {
+            uint32_t sub = req->a0;
+            if (sub == 0u) {
+                /* PROBE: read g_link_ctx bytes + quick IQ amplitude */
+                uint32_t ctx_base = G_LINK_CTX_BASE;
+                if (req->a1 != 0u) ctx_base = req->a1 & ~3u;
+                uint32_t probe_len = G_LINK_CTX_PROBE_LEN;
+                if (probe_len > sizeof(g_mmio_buf)) probe_len = sizeof(g_mmio_buf);
+                if (!s2_is_read_allowed(ctx_base, probe_len)) {
+                    send_rsp(opened, CMD_GAIN_CTL, 0xdead0004u, NULL, 0u);
+                    break;
+                }
+                uint32_t nwords = probe_len / 4u;
+                for (uint32_t i = 0; i < nwords; i++)
+                    g_mmio_buf[i] = REG32(ctx_base + i * 4u);
+                uint32_t amp[4];
+                quick_amp_measure(amp);
+                uint32_t rsp_words = nwords + 6u;
+                g_mmio_buf[nwords + 0u] = amp[0];
+                g_mmio_buf[nwords + 1u] = amp[1];
+                g_mmio_buf[nwords + 2u] = amp[2];
+                g_mmio_buf[nwords + 3u] = amp[3];
+                g_mmio_buf[nwords + 4u] = ctx_base;
+                g_mmio_buf[nwords + 5u] = g_agc_locked | ((uint32_t)g_agc_gain_val << 8)
+                                         | ((uint32_t)g_agc_gain_off << 16)
+                                         | ((uint32_t)g_agc_gain_cnt << 24);
+                send_rsp(opened, CMD_GAIN_CTL, 0u, g_mmio_buf, rsp_words * 4u);
+            } else if (sub == 1u) {
+                /* WRITE_BYTE: write value a2 to G_LINK_CTX_BASE[a1], measure effect.
+                 * No custom base — all writes go through the TX write guard. */
+                uint32_t off = req->a1 & 0xffu;
+                uint8_t val = (uint8_t)(req->a2 & 0xffu);
+                uint32_t addr = G_LINK_CTX_BASE + off;
+                if (is_write_forbidden(addr)) {
+                    send_rsp(opened, CMD_GAIN_CTL, 0xdead0003u, NULL, 0u);
+                    break;
+                }
+                write_byte_at(addr, val);
+                VTASK_DELAY(2);
+                uint32_t amp[4];
+                quick_amp_measure(amp);
+                uint32_t res[8];
+                res[0] = off;
+                res[1] = (uint32_t)val;
+                res[2] = (uint32_t)read_byte_at(addr);
+                res[3] = G_LINK_CTX_BASE;
+                res[4] = amp[0];
+                res[5] = amp[1];
+                res[6] = amp[2];
+                res[7] = amp[3];
+                send_rsp(opened, CMD_GAIN_CTL, 0u, res, sizeof(res));
+            } else if (sub == 2u) {
+                /* LOCK: set persistent gain override at G_LINK_CTX_BASE only. */
+                g_agc_gain_val = (uint8_t)(req->a1 & 0xffu);
+                g_agc_gain_off = (uint8_t)((req->a2 & 0xffu) ? (req->a2 & 0xffu) : 0x11u);
+                g_agc_gain_cnt = (uint8_t)((req->a3 & 0xffu) ? (req->a3 & 0xffu) : 1u);
+                if (g_agc_gain_cnt > 16u) g_agc_gain_cnt = 16u;
+                if (s2_is_write_range_forbidden(G_LINK_CTX_BASE + g_agc_gain_off,
+                                                (uint32_t)g_agc_gain_cnt)) {
+                    send_rsp(opened, CMD_GAIN_CTL, 0xdead0003u, NULL, 0u);
+                    break;
+                }
+                g_agc_locked = 1u;
+                for (uint8_t i = 0; i < g_agc_gain_cnt; i++)
+                    write_byte_at(G_LINK_CTX_BASE + g_agc_gain_off + i, g_agc_gain_val);
+                uint32_t res[4] = {
+                    g_agc_locked, (uint32_t)g_agc_gain_val,
+                    (uint32_t)g_agc_gain_off, (uint32_t)g_agc_gain_cnt
+                };
+                send_rsp(opened, CMD_GAIN_CTL, 0u, res, sizeof(res));
+            } else if (sub == 3u) {
+                /* UNLOCK: restore stock AGC */
+                g_agc_locked = 0u;
+                uint32_t res[4];
+                res[0] = 0u; res[1] = 0u; res[2] = 0u; res[3] = 0u;
+                send_rsp(opened, CMD_GAIN_CTL, 0u, res, sizeof(res));
+            } else {
+                send_rsp(opened, CMD_GAIN_CTL, 0xdead0002u, NULL, 0u);
+            }
+            break;
+        }
+        case CMD_FM_DEMOD: {
+            run_fm_demod_capture(opened, req->a0, req->a1, req->a2);
+            break;
+        }
+        case CMD_FM_DEMOD_STREAM: {
+            run_fm_demod_stream(opened, req->a0, req->a1, req->a2, req->a3);
+            break;
+        }
+#ifdef TARGET_G3_1400
+        case CMD_GAIN_TABLE_HOLD: {
+            uint32_t sub = req->a0;
+            if (sub == 0u) {
+                /* ENABLE: stamp clean step byte into all 88 records */
+                if (s2_is_write_range_forbidden(GAIN_TABLE_ADDR,
+                        GAIN_TABLE_RECS * GAIN_TABLE_REC_WORDS * 4u)) {
+                    send_rsp(opened, CMD_GAIN_TABLE_HOLD, 0xdead0003u, NULL, 0u);
+                    break;
+                }
+                g_gain_hold_ready = 0u;
+                g_gain_hold_active = 1u;
+                uint32_t res[3] = { 1u, 0u, GAIN_TABLE_ADDR };
+                send_rsp(opened, CMD_GAIN_TABLE_HOLD, 0u, res, sizeof(res));
+            } else if (sub == 1u) {
+                /* DISABLE: release gain table */
+                g_gain_hold_active = 0u;
+                g_gain_hold_ready = 0u;
+                uint32_t res[3] = { 0u, 0u, GAIN_TABLE_ADDR };
+                send_rsp(opened, CMD_GAIN_TABLE_HOLD, 0u, res, sizeof(res));
+            } else if (sub == 2u) {
+                /* STATUS */
+                uint32_t w0 = REG32(GAIN_TABLE_ADDR);
+                uint32_t res[4] = {
+                    g_gain_hold_active, g_gain_hold_ready,
+                    (w0 >> 24) & 0xffu, GAIN_TABLE_ADDR
+                };
+                send_rsp(opened, CMD_GAIN_TABLE_HOLD, 0u, res, sizeof(res));
+            } else {
+                send_rsp(opened, CMD_GAIN_TABLE_HOLD, 0xdead0002u, NULL, 0u);
+            }
+            break;
+        }
+#endif
         default:
             send_rsp(opened, req->cmd, 0xdead0001u, NULL, 0u);
             break;
@@ -1013,6 +1512,20 @@ int odji_omc_hook(void)
     attr.rsv[2]     = 0u;
 
     int rc = KAL_TASK_CREATE(&g_task_handle, &attr);
-    AP_LOG(4, "[ODJI-AP] omc_hook ret=%d task_rc=%d handle=%p\r\n", ret, rc, g_task_handle);
+
+    struct kal_task_attr agc_attr;
+    agc_attr.name       = "odji_agc";
+    agc_attr.stack_buf  = NULL;
+    agc_attr.stack_size = 0x400u;
+    agc_attr.priority   = 0x19u;
+    agc_attr.flags      = 0u;
+    agc_attr.entry      = odji_agc_task;
+    agc_attr.arg        = NULL;
+    agc_attr.rsv[0]     = 0u;
+    agc_attr.rsv[1]     = 0u;
+    agc_attr.rsv[2]     = 0u;
+
+    int agc_rc = KAL_TASK_CREATE(&g_agc_task_handle, &agc_attr);
+    AP_LOG(4, "[ODJI-AP] omc_hook ret=%d sdr_rc=%d agc_rc=%d\r\n", ret, rc, agc_rc);
     return ret;
 }

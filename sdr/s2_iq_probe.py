@@ -132,7 +132,7 @@ def main() -> int:
             print("  fbflash cp:", out.strip(), flush=True)
             time.sleep(0.8)  # Let CP kick off passive DL sync scan on L1C!
             # Check live RXDFE & RF registers now that CP is scanning!
-            for lbl, reg in [("RXDFE_CH0_50", "52081050"), ("RF_AFE_A010", "5211a010"), ("DFE_0c", "5002000c"), ("DFE_24", "50020024")]:
+            for lbl, reg in [("DFE_CH0_50 (TXDFE window, read-only)", "52081050"), ("RF_AFE_A010", "5211a010"), ("DFE_0c", "5002000c"), ("DFE_24", "50020024")]:
                 print(f"  {lbl}: {fb_raw(t, dp, node, f'odji:r32 {reg}').splitlines()[-1]}", flush=True)
             try_captures(t, dp, node, outdir, "cp_scan")
 

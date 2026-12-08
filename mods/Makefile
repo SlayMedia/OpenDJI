@@ -9,7 +9,11 @@
 # Check only:`make check-host` (host gcc -fsyntax-only; no cross compiler).
 
 CROSS   ?= aarch64-linux-android28-
-CC      ?= $(CROSS)clang
+# make predefines CC=cc, so `?=` would never apply: default to the NDK
+# compiler unless CC was given on the command line or in the environment.
+ifeq ($(origin CC),default)
+CC      := $(CROSS)clang
+endif
 HOSTCC  ?= gcc
 BUILD   := build
 CFLAGS  := -O2 -Wall -Wextra -fPIC -fvisibility=hidden -I.

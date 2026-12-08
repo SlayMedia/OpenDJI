@@ -98,6 +98,7 @@ static void decode_scanline(fm_cvbs_demod_t *d)
 
     int y = d->cur_line - first_active;
     if (y < 0 || y >= active_h || d->line_len < 64) return;
+    d->line_ok[y] = 1;
 
     const float fs = (float)d->sample_rate_hz;
     const float us_to_s = fs * 1e-6f;
@@ -360,6 +361,7 @@ static inline int process_baseband_sample(fm_cvbs_demod_t *d, float bb)
                 field_done = 1;
             }
             d->cur_line = 0;
+            for (int k = 0; k < CVBS_OUT_H_MAX; k++) d->line_ok[k] = 0;
             d->vsync_cooldown = 180;
         }
     } else {
@@ -386,6 +388,7 @@ static inline int process_baseband_sample(fm_cvbs_demod_t *d, float bb)
         if (d->vsync_cooldown > 0) d->vsync_cooldown--;
         if (d->cur_line >= (d->detected_std == CVBS_STD_PAL ? 313 : 263)) {
             d->cur_line = 0;
+            for (int k = 0; k < CVBS_OUT_H_MAX; k++) d->line_ok[k] = 0;
             d->frames_completed++;
             field_done = 1;
         }
@@ -457,7 +460,35 @@ void fm_cvbs_blit_640x360(const fm_cvbs_demod_t *d, uint32_t *dst_argb, int dst_
     for (int y = 0; y < 360; y++) {
         int sy = (y * src_h) / 360;
         if (sy >= src_h) sy = src_h - 1;
-        const uint32_t *src = &d->fb[sy * CVBS_OUT_W];
+        const uint32_t *src;
+        if (d->line_ok[sy]) {
+            src = &d->fb[sy * CVBS_OUT_W];
+        } else {
+            int above = -1, below = -1;
+            for (int s = sy - 1; s >= 0; s--) {
+                if (d->line_ok[s]) { above = s; break; }
+            }
+            for (int s = sy + 1; s < src_h; s++) {
+                if (d->line_ok[s]) { below = s; break; }
+            }
+            if (above >= 0 && below >= 0) {
+                const uint32_t *ra = &d->fb[above * CVBS_OUT_W];
+                const uint32_t *rb = &d->fb[below * CVBS_OUT_W];
+                uint32_t *dst_row = &dst_argb[y * dst_stride_px];
+                int da = sy - above, db = below - sy, dt = da + db;
+                for (int x = 0; x < CVBS_OUT_W; x++) {
+                    uint32_t a = ra[x], b = rb[x];
+                    uint32_t r = ((a >> 16 & 0xff) * db + (b >> 16 & 0xff) * da) / (uint32_t)dt;
+                    uint32_t g = ((a >> 8  & 0xff) * db + (b >> 8  & 0xff) * da) / (uint32_t)dt;
+                    uint32_t bl= ((a       & 0xff) * db + (b       & 0xff) * da) / (uint32_t)dt;
+                    dst_row[x] = 0xff000000u | (r << 16) | (g << 8) | bl;
+                }
+                continue;
+            }
+            src = (above >= 0) ? &d->fb[above * CVBS_OUT_W]
+                : (below >= 0) ? &d->fb[below * CVBS_OUT_W]
+                : &d->fb[sy * CVBS_OUT_W];
+        }
         uint32_t *dst = &dst_argb[y * dst_stride_px];
         for (int x = 0; x < CVBS_OUT_W; x++) {
             dst[x] = src[x];

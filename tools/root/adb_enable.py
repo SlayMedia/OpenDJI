@@ -7,19 +7,27 @@ The cmd_id is not statically isolable and moves between builds/boots, so toolya
 scans 0x60-0x6F and treats a USB disconnect as the success signal.
 
 This script reuses the same frame format (verified against toolya's test vector)
-but does NOT assume the model: it will talk to any device presenting the DJI
-goggles DUML interface (MI04 ff/43/01, bulk OUT 0x04 / IN 0x85).
+and includes the full 28-packet DUML handshake (from the AGPL reference
+implementations: Goggles-3-Desktop-link, shramko-goggles-link, toolya) that must
+precede the enable command.  The handshake keeps the goggles in normal mode (UI
+running) while adding the ADB interface via USB re-enumeration — there is NO
+reboot into sysmode.
+
+It will talk to any device presenting the DJI goggles DUML interface (MI04
+ff/43/01, bulk OUT 0x04 / IN 0x85).
 
 Safety:
   * dry-run by default: builds and prints the packets, sends nothing
   * --send requires --yes
   * each candidate is sent once, 200 ms apart; a disconnect stops the scan
   * nothing is written to the device beyond the DUML command itself
+  * the enable is temporary: a power-cycle of the goggles reverts to stock
 
 Usage:
     adb_enable.py                  # show what would be sent
-    adb_enable.py --send --yes     # actually scan 0x60..0x6F
+    adb_enable.py --send --yes     # handshake + enable (0x64, then 0x60-0x6F)
     adb_enable.py --send --yes --cmd-id 0x64   # single candidate
+    adb_enable.py --send --yes --no-handshake  # skip handshake (old behavior)
 """
 
 from __future__ import annotations
@@ -82,6 +90,31 @@ def make_pkt(dst: int, cmd_set: int, cmd_id: int, payload: bytes, ack: int, seq:
     return frame(body)
 
 
+def handshake_packets() -> list[bytes]:
+    """Build the 28-packet DUML handshake (from the AGPL reference implementations).
+
+    4 init packets + 24 config packets.  The goggles reply with device info
+    (model, firmware) and a '</dji>' marker when the handshake is complete.
+    """
+    init_bodies: list[bytes] = [
+        bytes([0x2A, 0x1F, 0x10, 0x27, 0x40, 0x00, 0x01]),
+        bytes([0x2A, 0x5C, 0x11, 0x27, 0x40, 0x00, 0x51, 0x04]),
+        bytes([0x2A, 0x9C, 0x12, 0x27, 0x42, 0x00, 0x32, 0x00]),
+        bytes([0x2A, 0x9C, 0x13, 0x27, 0x42, 0x00, 0x32, 0x31, 0x31, 0x00, 0x00, 0x00]),
+    ]
+    pkts = [frame(b) for b in init_bodies]
+    for i in range(24):
+        body = bytes([
+            0x2A, 0xBC, 0x14 + i, 0x27, 0x40, 0x00, 0x4F, 0x01,
+            0x00, i & 0xFF, 0x00, 0x00, 0xE8, 0x03, 0x00, 0x00,
+        ])
+        pkts.append(frame(body))
+    return pkts
+
+
+HANDSHAKE_EXPECT = b"</dji>"
+
+
 def selftest() -> None:
     # toolya core/src/contract.rs test vector
     want = "550e04662a1b112740076401349d"
@@ -89,6 +122,8 @@ def selftest() -> None:
     if got != want:
         sys.exit(f"selftest FAILED: {got} != {want}")
     print(f"selftest ok ({got})")
+    hs = handshake_packets()
+    assert len(hs) == 28, f"handshake: expected 28 packets, got {len(hs)}"
 
 
 def _find_duml_iface(dev):
@@ -133,12 +168,83 @@ def claim(dev):
     return iface
 
 
+def drain(dev, timeout_ms: int = 200, rounds: int = 15) -> None:
+    """Read and discard any stale data on the IN endpoint."""
+    for _ in range(rounds):
+        try:
+            dev.read(EP_IN, 65536, timeout=timeout_ms)
+        except Exception:
+            break
+
+
+def do_handshake(dev) -> bytes:
+    """Send the 28-packet handshake and collect every reply byte.
+
+    Returns the accumulated reply blob.  The caller checks for the
+    '</dji>' marker to confirm the goggles are ready for the enable.
+    """
+    pkts = handshake_packets()
+    blob = bytearray()
+    for i, pkt in enumerate(pkts):
+        try:
+            dev.write(EP_OUT, pkt, timeout=1000)
+        except Exception:
+            break
+        time.sleep(0.05 if i < 4 else 0.06)
+        try:
+            resp = dev.read(EP_IN, 65536, timeout=300)
+            blob.extend(resp)
+            if HANDSHAKE_EXPECT in blob:
+                return bytes(blob)
+        except Exception:
+            pass
+    for _ in range(20):
+        try:
+            resp = dev.read(EP_IN, 65536, timeout=300)
+            blob.extend(resp)
+            if HANDSHAKE_EXPECT in blob:
+                return bytes(blob)
+        except Exception:
+            pass
+    return bytes(blob)
+
+
+def parse_device_info(blob: bytes) -> tuple[str | None, str | None]:
+    """Extract device id and firmware version from the handshake reply."""
+    import re
+
+    text = blob.decode("ascii", errors="replace")
+    dev_match = re.search(r'id="([^"]+)"', text)
+    fw_match = re.search(r'formal="([^"]+)"', text) or re.search(r'version="([^"]+)"', text)
+    return (dev_match.group(1) if dev_match else None, fw_match.group(1) if fw_match else None)
+
+
+def send_enable(dev, pkt: bytes, wait_s: float = 5.0) -> bool:
+    """Send one enable packet and wait for USB re-enumeration (disconnect).
+
+    Returns True if the device disconnected (success signal).
+    """
+    try:
+        dev.write(EP_OUT, pkt, timeout=1000)
+    except Exception:
+        return True
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        try:
+            dev.read(EP_IN, 1024, timeout=150)
+        except Exception as exc:
+            if "No such device" in str(exc) or "Entity not found" in str(exc):
+                return True
+    return False
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--send", action="store_true", help="actually send packets")
     ap.add_argument("--yes", action="store_true", help="confirm sending")
     ap.add_argument("--cmd-id", type=lambda s: int(s, 0), help="single cmd_id instead of the 0x60-0x6F scan")
     ap.add_argument("--delay", type=float, default=0.2, help="seconds between candidates")
+    ap.add_argument("--no-handshake", action="store_true", help="skip the DUML handshake (old behavior)")
     args = ap.parse_args()
 
     selftest()
@@ -147,6 +253,12 @@ def main() -> None:
     print(f"candidates: {[hex(i) for i in ids]}")
 
     if not args.send:
+        if not args.no_handshake:
+            hs = handshake_packets()
+            print(f"\nhandshake ({len(hs)} packets):")
+            for i, pkt in enumerate(hs):
+                print(f"  [{i:2d}] {pkt.hex()}")
+        print("\nenable candidates:")
         for cid in ids:
             print("  ", make_pkt(TARGET, CMD_SET, cid, b"\x01", ACK, 0x2711).hex())
         print("\ndry-run only. add --send --yes to transmit.")
@@ -158,12 +270,56 @@ def main() -> None:
     claim(dev)
     print(f"device: {dev.idVendor:04x}:{dev.idProduct:04x} bus {dev.bus} addr {dev.address}")
 
+    if not args.no_handshake:
+        print("draining stale data...")
+        drain(dev)
+        print("sending DUML handshake (28 packets)...")
+        blob = do_handshake(dev)
+        if HANDSHAKE_EXPECT in blob:
+            dev_id, fw = parse_device_info(blob)
+            print(f"handshake ok — device: {dev_id or '?'}, firmware: {fw or 'unknown'}")
+        else:
+            print(f"warning: handshake got {len(blob)} bytes but no </dji> marker")
+            print("  continuing with enable anyway...")
+
+        drain(dev, timeout_ms=200, rounds=5)
+        print("sending ADB enable (service mode — temporary, reverts on power-cycle)...")
+
+        enable_pkt = make_pkt(TARGET, CMD_SET, 0x64, b"\x01", ACK, 0x2711)
+        if send_enable(dev, enable_pkt):
+            print("service mode enabled (cmd_id 0x64) — check `adb devices`")
+            return
+
+        print("cmd_id 0x64 did not switch — trying 0x60-0x6F fallbacks...")
+        drain(dev, timeout_ms=200, rounds=5)
+        for n, cid in enumerate(ids):
+            if cid == 0x64:
+                continue
+            pkt = make_pkt(TARGET, CMD_SET, cid, b"\x01", ACK, 0x2711 + n)
+            try:
+                dev.write(EP_OUT, pkt, timeout=1000)
+                print(f"  sent cmd_id {cid:#04x}")
+            except Exception as exc:
+                print(f"  service mode enabled by cmd_id {cid:#04x}")
+                return
+            time.sleep(args.delay)
+            try:
+                resp = dev.read(EP_IN, 1024, timeout=150)
+            except Exception as exc:
+                if "No such device" in str(exc) or "Entity not found" in str(exc):
+                    print(f"  service mode enabled by cmd_id {cid:#04x}")
+                    return
+
+        print("scan finished without a disconnect — no enable observed")
+        return
+
+    # Legacy path: no handshake, raw scan
     for n, cid in enumerate(ids):
         pkt = make_pkt(TARGET, CMD_SET, cid, b"\x01", ACK, 0x2711 + n)
         try:
             dev.write(EP_OUT, pkt, timeout=1000)
             print(f"  sent cmd_id {cid:#04x}")
-        except Exception as exc:  # disconnect, stall, pipe error
+        except Exception as exc:
             print(f"  device stopped responding after {cid:#04x}: {type(exc).__name__}: {exc}")
             print("  -> that is the expected success signal: check `lsusb` / `adb devices`")
             return

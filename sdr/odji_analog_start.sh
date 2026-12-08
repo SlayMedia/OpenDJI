@@ -97,12 +97,30 @@ if [ "$MODE" = "stop" ]; then
 fi
 
 # --- MODE: start ---
-echo "[1/5] Checking local builds..."
-if [ ! -f "$SCRIPT_DIR/s2_ap_hook.bin" ] || [ ! -f "$SCRIPT_DIR/s2_ap_hook_g3.bin" ] || [ ! -f "$SCRIPT_DIR/s2_sdr_daemon" ]; then
-    sh "$SCRIPT_DIR/build.sh"
-fi
-if [ ! -f "$REPO_ROOT/mods/build/mod_sdr_view.so" ]; then
-    (cd "$REPO_ROOT/mods/mods/sdr-view" && ./build.sh)
+echo "[1/5] Building from source and verifying the receive-only guard..."
+# Always rebuild: never deploy a stale binary. build.sh runs the host tests
+# and ends with verify_tx_guard.sh, so with `set -e` a missing TX guard stops
+# the launch here, before anything touches the goggles.
+bash "$SCRIPT_DIR/build.sh"
+
+# UI mods: rebuild in the NDK builder image when it is available; otherwise
+# refuse to deploy any .so older than its sources.
+MODS_DIR="$REPO_ROOT/mods"
+if command -v docker >/dev/null 2>&1 && docker image inspect opendji-mods-builder >/dev/null 2>&1; then
+    MSYS_NO_PATHCONV=1 docker run --rm -v "$MODS_DIR:/src" -w /src opendji-mods-builder \
+        make -B all
+else
+    for so in libodji_loader.so mod_display_hook.so mod_menu_inject.so mod_analog_menu.so mod_sdr_view.so; do
+        if [ ! -f "$MODS_DIR/build/$so" ]; then
+            echo "ERROR: mods/build/$so missing; build it first (cd mods && make docker)" >&2
+            exit 1
+        fi
+        newer="$(find "$MODS_DIR" -path "$MODS_DIR/build" -prune -o \( -name '*.c' -o -name '*.h' \) -newer "$MODS_DIR/build/$so" -print | head -n 1)"
+        if [ -n "$newer" ]; then
+            echo "ERROR: mods/build/$so is older than ${newer#$REPO_ROOT/}; rebuild (cd mods && make docker)" >&2
+            exit 1
+        fi
+    done
 fi
 
 if [ "$SKIP_BRINGUP" -eq 0 ]; then
@@ -132,9 +150,16 @@ for mod in mod_display_hook.so mod_menu_inject.so mod_analog_menu.so mod_sdr_vie
         echo "  note: $mod not built yet (skipping)"
     fi
 done
+# Themes are directories (themes/<name>/theme.json [+ bg.ppm]); the menu
+# loads /data/local/tmp/odji/themes/<name>/theme.json.
 if [ -d "$REPO_ROOT/mods/mods/analog-menu/themes" ]; then
-    for t in "$REPO_ROOT/mods/mods/analog-menu/themes/"*.theme; do
-        [ -f "$t" ] && $ADB push "$t" "/data/local/tmp/odji/themes/$(basename "$t")" >/dev/null
+    for t in "$REPO_ROOT/mods/mods/analog-menu/themes/"*/; do
+        name="$(basename "$t")"
+        [ -f "$t/theme.json" ] || continue
+        adb_sh "mkdir -p /data/local/tmp/odji/themes/$name"
+        for f in "$t"*; do
+            [ -f "$f" ] && $ADB push "$f" "/data/local/tmp/odji/themes/$name/$(basename "$f")" >/dev/null
+        done
     done
 fi
 # Enable native "ODJI" sidebar entry in mod_menu_inject.so
