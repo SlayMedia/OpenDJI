@@ -1179,6 +1179,20 @@ static void render_canvas_src(fm_cvbs_demod_t *src, u32 mode, u32 freq_mhz,
         p = buf_u64(p, src->hsync_count);
         p = buf_str(p, " V"); p = buf_u64(p, src->vsync_count);
         px_text(8, 8, hud, 0xffe8f7ff);
+        /* No carrier on this channel: the raster is just noise the H-sync gate
+         * let through. Dim it and say so, rather than showing a snow field.
+         * The E-derived level is -55 dBm on an active carrier and <= -85 on an
+         * empty channel, so -82 is a safe threshold. */
+        if (sig_db <= -82) {
+            for (u32 yy = 24; yy < CANVAS_H; yy++)
+                for (u32 xx = 0; xx < CANVAS_W; xx++) {
+                    u32 *px = &g_canvas.pixels[yy * CANVAS_W + xx];
+                    u32 c = *px;
+                    u32 r = ((c >> 16) & 0xff) / 4u, g = ((c >> 8) & 0xff) / 4u, b = (c & 0xff) / 4u;
+                    *px = 0xff000000u | (r << 16) | (g << 8) | b;
+                }
+            px_text(CANVAS_W / 2u - 44u, CANVAS_H / 2u - 4u, "NO SIGNAL", 0xff6fe0ff);
+        }
         u64 tw = now_us();
         write_canvas_fast(&g_canvas, sizeof(g_canvas));
         g_last_write_us = now_us() - tw;
@@ -2664,6 +2678,13 @@ int c_main(int argc, char **argv)
              * what restores it. */
             static u32 fms_dead_run;
             if (have_st) {
+                /* Live signal level from the hook's per-block energy E (power).
+                 * dbm = -120 + 20*log10(rms); measured -59 on an active R8
+                 * carrier vs -114..-120 on an empty channel. EMA-smoothed so
+                 * the HUD number doesn't jitter. */
+                s32 dbmE = -120 + approx_20log10(isqrt32(fst[6]) + 1u);
+                if (dbmE < -120) dbmE = -120;
+                cur_dbm = (cur_dbm * 3 + dbmE) / 4;
                 if (fst[3] == 0u) {
                     if (++fms_dead_run == 2u) {
                         err_str("fms: RX ring stopped (hook produced no samples); needs radio bring-up\n");
@@ -2678,6 +2699,21 @@ int c_main(int argc, char **argv)
                     g_rx_dead = 0;
                 }
             }
+            /* No carrier: the H-sync gate rejects pure noise, so no new field
+             * is shown and the canvas would otherwise freeze on the last good
+             * frame. When the level is at the floor and nothing new has been
+             * shown since the previous burst, force a dimmed "NO SIGNAL" frame
+             * (render_canvas_src draws the banner for sig_db <= -82). */
+            {
+                static u32 nosig_last_shown;
+                if (have_st && !g_rx_dead && cur_dbm <= -82 &&
+                    g_fms_shown == nosig_last_shown) {
+                    g_fms_hud.db = cur_dbm;
+                    render_canvas(1u, cur_freq, BAND_NAMES[cur_band], cur_ch, cur_dbm,
+                                  cur_ant, 0u, ++g_fms_seq, 1);
+                }
+                nosig_last_shown = g_fms_shown;
+            }
             if (!burst_ok) {
                 fms_fail++;
                 err_str("fms: burst failed, reopening\n");
@@ -2686,7 +2722,7 @@ int c_main(int argc, char **argv)
                 fd = -1;
                 stream_aborted = 1;          /* flush EP_IN on reopen */
             } else if ((fms_bursts & 3u) == 0u) {
-                char msg[256], *p = msg;
+                char msg[320], *p = msg;
                 p = buf_str(p, "fms: bursts="); p = buf_u64(p, fms_bursts);
                 p = buf_str(p, " fields=");     p = buf_u64(p, g_fms_fields);
                 p = buf_str(p, " good=");       p = buf_u64(p, g_fms_good);
@@ -2705,6 +2741,11 @@ int c_main(int argc, char **argv)
                     p = buf_str(p, " drops="); p = buf_u64(p, fst[1]);
                     p = buf_str(p, " gaps=");  p = buf_u64(p, fst[2]);
                     p = buf_str(p, " txw=");   p = buf_u64(p, fst[5]);
+                    {
+                        u32 e = fst[6];
+                        p = buf_str(p, " E=");     p = buf_u64(p, e);
+                        p = buf_str(p, " dbm=");   p = buf_s64(p, cur_dbm);
+                    }
                 }
                 p = buf_str(p, "\n");
                 out_str(msg);
