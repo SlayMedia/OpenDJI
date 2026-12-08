@@ -31,3 +31,4 @@ bootarea_goggles_*
 **/flight_record/
 **/*.DAT
 **/DJIFlightRecord*
+sdr/s2_sdr_daemon_routes
